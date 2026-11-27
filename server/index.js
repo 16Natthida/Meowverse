@@ -3040,6 +3040,45 @@ app.get('/api/products/public', async (req, res) => {
       }
     }
 
+    // ทุกรอบพรีออเดอร์ที่เปิดอยู่พร้อมกันของแต่ละสินค้า เพื่อให้ลูกค้าเลือกรอบเองได้
+    const preorderRoundsByProduct = new Map()
+    if (productIds.length > 0) {
+      const [openRoundRows] = await pool.query(
+        `
+        SELECT
+          prp.prod_id AS productId,
+          prp.round_id AS roundId,
+          prp.round_price AS roundPrice,
+          prp.china_shipping_fee_thb AS chinaShippingFeeThb,
+          r.round_name AS roundName,
+          r.start_date AS startDate,
+          r.end_date AS endDate
+        FROM preorder_round_products prp
+        JOIN preorder_rounds r ON r.round_id = prp.round_id
+        WHERE prp.prod_id IN (?)
+          AND LOWER(r.status) IN ('active', 'open', 'scheduled')
+          AND r.start_date <= NOW()
+          AND r.end_date >= NOW()
+        ORDER BY r.end_date ASC, r.round_id ASC
+      `,
+        [productIds],
+      )
+
+      for (const roundRow of openRoundRows) {
+        if (isImportFeeOnlyRoundName(roundRow.roundName)) continue
+        const list = preorderRoundsByProduct.get(roundRow.productId) || []
+        list.push({
+          roundId: Number(roundRow.roundId),
+          name: roundRow.roundName || `รอบที่ ${roundRow.roundId}`,
+          startDate: roundRow.startDate,
+          endDate: roundRow.endDate,
+          price: Number(roundRow.roundPrice) > 0 ? Number(roundRow.roundPrice) : null,
+          chinaShippingFeeThb: Number(roundRow.chinaShippingFeeThb) || 0,
+        })
+        preorderRoundsByProduct.set(roundRow.productId, list)
+      }
+    }
+
     const products = productRows.map((row) => {
       const flavorPrices = parseFlavorPricesMap(row.flavorPrices)
       const basePrice = getLowestFlavorPrice(flavorPrices, 'ready', row.basePrice)
@@ -3064,6 +3103,7 @@ app.get('/api/products/public', async (req, res) => {
         preorderPrice,
         price: Number(row.price ?? basePrice) || 0,
         preorderRoundId: row.preorderRoundId ? Number(row.preorderRoundId) : null,
+        preorderRounds: preorderRoundsByProduct.get(row.id) || [],
         chinaShippingFeeThb: Number(row.chinaShippingFeeThb) || 0,
         imageUrls: imageUrlMap.get(row.id) || [],
         images: fullImageMap.get(row.id) || [],

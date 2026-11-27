@@ -173,6 +173,10 @@ router.get('/', async (req, res) => {
          END) AS item_type,
          p.prod_name AS name,
          c.round_id AS round_id,
+         (SELECT r.round_name
+          FROM preorder_rounds r
+          WHERE r.round_id = COALESCE(c.preorder_round_id, c.round_id)
+          LIMIT 1) AS preorder_round_name,
          (SELECT LOWER(r.status)
           FROM preorder_rounds r
           WHERE r.round_id = c.preorder_round_id
@@ -186,6 +190,7 @@ router.get('/', async (req, res) => {
                  FROM preorder_round_products prp
                  JOIN preorder_rounds r ON prp.round_id = r.round_id
                  WHERE prp.prod_id = p.prod_id
+                   AND (c.preorder_round_id IS NULL OR prp.round_id = c.preorder_round_id)
                    AND LOWER(r.status) IN ('active', 'scheduled')
                    AND r.start_date <= NOW()
                    AND r.end_date >= NOW()
@@ -365,7 +370,23 @@ router.post('/', async (req, res) => {
 
       let effectiveRoundId = round_id || null
       let effectiveRoundPrice = round_price != null && Number(round_price) > 0 ? Number(round_price) : null
-      if (requestedType === 'preorder' && !effectiveRoundPrice) {
+      if (requestedType === 'preorder' && round_id) {
+        // ลูกค้าเลือกรอบเอง: ยืนยันว่าสินค้านี้อยู่ในรอบนั้นจริง และใช้ราคาของรอบนั้นจากฐานข้อมูล
+        const [chosenRows] = await connection.query(
+          `SELECT prp.round_id AS round_id, prp.round_price AS round_price
+           FROM preorder_round_products prp
+           WHERE prp.prod_id = ? AND prp.round_id = ?
+           LIMIT 1`,
+          [prod_id, round_id],
+        )
+        if (chosenRows.length === 0) {
+          await connection.rollback()
+          connection.release()
+          return res.status(400).json({ error: 'สินค้านี้ไม่ได้เปิดขายในรอบพรีออเดอร์ที่เลือก' })
+        }
+        effectiveRoundId = chosenRows[0].round_id
+        effectiveRoundPrice = Number(chosenRows[0].round_price) > 0 ? Number(chosenRows[0].round_price) : null
+      } else if (requestedType === 'preorder' && !effectiveRoundPrice) {
         const [roundRows] = await connection.query(
           `SELECT prp.round_id AS round_id, prp.round_price AS round_price
            FROM preorder_round_products prp
@@ -407,9 +428,9 @@ router.post('/', async (req, res) => {
             requestedType,
             effectiveFlavor || null,
             pack_size || null,
-            round_id || existing[0].round_id || null,
-            requestedType === 'preorder' ? round_id || existing[0].round_id || null : null,
-            Number(round_price) > 0 ? round_price : Number(existing[0].round_price) > 0 ? existing[0].round_price : null,
+            effectiveRoundId || existing[0].round_id || null,
+            requestedType === 'preorder' ? effectiveRoundId || existing[0].round_id || null : null,
+            effectiveRoundPrice || (Number(existing[0].round_price) > 0 ? existing[0].round_price : null),
             existing[0].cart_id,
           ],
         )

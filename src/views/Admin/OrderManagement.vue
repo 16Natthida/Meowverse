@@ -28,6 +28,7 @@ const salesView = ref('summary')
 const searchQuery = ref('')
 const typeFilter = ref('all')
 const statusFilter = ref('all')
+const roundFilter = ref('all') // 'all' หรือ round_id ของรอบพรีออเดอร์ที่เลือกกรอง
 const selectedOrder = ref(null)
 const selectedOrderLoading = ref(false)
 const selectedOrderError = ref('')
@@ -134,6 +135,34 @@ watch(typeFilter, (val) => {
   productFilterType.value = val
 }, { immediate: true })
 
+// ── รายการรอบพรีออเดอร์สำหรับปุ่มกรอง (รวบรวมจากสรุปยอดขายและออเดอร์) ──
+const roundOptions = computed(() => {
+  const map = new Map()
+  const add = (id, name) => {
+    if (id == null || id === '') return
+    const key = String(id)
+    if (!map.has(key)) map.set(key, { id: key, name: name || `รอบที่ ${key}` })
+  }
+  for (const r of Array.isArray(productSalesSummary.value) ? productSalesSummary.value : []) {
+    if (String(r.item_type || '').toLowerCase() === 'preorder') {
+      add(r.preorder_round_id, r.preorder_round_name)
+    }
+  }
+  for (const o of orders.value) {
+    if (normalizeStatus(o.Order_type) === 'preorder') add(o.preorder_round_id, o.preorder_round_name)
+  }
+  return [...map.values()].sort((a, b) => Number(b.id) - Number(a.id))
+})
+
+function matchesRoundFilter(roundId) {
+  return roundFilter.value === 'all' || String(roundId ?? '') === String(roundFilter.value)
+}
+
+// เลือกดูเฉพาะพร้อมส่ง → ไม่มีรอบให้กรอง ล้างตัวกรองรอบทิ้ง
+watch([typeFilter, productFilterType], ([t, p]) => {
+  if (t === 'ready' || p === 'ready') roundFilter.value = 'all'
+})
+
 const salesPageMeta = computed(() => {
   if (route.meta?.orderType === 'ready') {
     return {
@@ -221,7 +250,11 @@ const filteredOrders = computed(() => {
         .toLowerCase()
         .includes(query)
 
-    return matchesType && matchesStatus && matchesSearch
+    const matchesRound =
+      roundFilter.value === 'all' ||
+      (normalizeStatus(order.Order_type) === 'preorder' && matchesRoundFilter(order.preorder_round_id))
+
+    return matchesType && matchesStatus && matchesSearch && matchesRound
   })
 })
 
@@ -233,7 +266,10 @@ const orderStats = computed(() => ({
     0,
   ),
   paid: orders.value.filter((order) => normalizeStatus(order.status) === 'paid').length,
-  preorder: orders.value.filter((order) => normalizeStatus(order.Order_type) === 'preorder').length,
+  preorder: orders.value.filter(
+    (order) =>
+      normalizeStatus(order.Order_type) === 'preorder' && matchesRoundFilter(order.preorder_round_id),
+  ).length,
   ready: orders.value.filter((order) => normalizeStatus(order.Order_type) === 'ready').length,
   pending: orders.value.filter((order) => normalizeStatus(order.status) === 'pending').length,
   Shipped: orders.value.filter((order) => normalizeStatus(order.status) === 'shipped').length,
@@ -249,8 +285,17 @@ const orderStats = computed(() => ({
 // ── สถิติของออเดอร์ที่ถูกจำกัดขอบเขตตาม typeFilter (ทั้งหมด/พร้อมส่ง/พรีออเดอร์) ──
 // ใช้กับการ์ดสรุปด้านบนตอนอยู่หน้า "จัดการรายการยอดขาย" เพื่อให้ตัวเลขตรงกับตัวกรองที่เลือก
 const scopedOrders = computed(() => {
-  if (typeFilter.value === 'all') return orders.value
-  return orders.value.filter((order) => normalizeStatus(order.Order_type) === typeFilter.value)
+  let list = orders.value
+  if (typeFilter.value !== 'all') {
+    list = list.filter((order) => normalizeStatus(order.Order_type) === typeFilter.value)
+  }
+  if (roundFilter.value !== 'all') {
+    list = list.filter(
+      (order) =>
+        normalizeStatus(order.Order_type) === 'preorder' && matchesRoundFilter(order.preorder_round_id),
+    )
+  }
+  return list
 })
 
 const orderKpiStats = computed(() => {
@@ -293,7 +338,16 @@ const summaryKpiStats = computed(() => {
 
 // Aggregate product sales by product id and item type (ignore flavor) so preorder and ready-to-ship rows stay separate
 const aggregatedProductSales = computed(() => {
-  const rows = Array.isArray(productSalesSummary.value) ? productSalesSummary.value : []
+  const allRows = Array.isArray(productSalesSummary.value) ? productSalesSummary.value : []
+  // เลือกรอบพรีออเดอร์แล้ว → เหลือเฉพาะรายการพรีออเดอร์ของรอบนั้น
+  const rows =
+    roundFilter.value === 'all'
+      ? allRows
+      : allRows.filter(
+          (r) =>
+            String(r.item_type || '').toLowerCase() === 'preorder' &&
+            matchesRoundFilter(r.preorder_round_id),
+        )
   const map = new Map()
 
   for (const r of rows) {
@@ -745,6 +799,20 @@ onUnmounted(() => {
       >
         <option value="summary">สรุปยอดขายรายสินค้า</option>
         <option value="orders">จัดการรายการยอดขาย</option>
+      </select>
+    </div>
+
+    <div v-if="typeFilter !== 'ready' && roundOptions.length > 0" class="view-filter-row">
+      <span class="view-filter-label">รอบพรีออเดอร์</span>
+      <select
+        v-model="roundFilter"
+        class="filter-select view-filter-select"
+        aria-label="รอบพรีออเดอร์"
+      >
+        <option value="all">ทุกรอบ</option>
+        <option v-for="round in roundOptions" :key="round.id" :value="round.id">
+          {{ round.name }}
+        </option>
       </select>
     </div>
 

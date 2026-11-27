@@ -134,6 +134,7 @@ const fetchCart = async () => {
         image: item.image ?? item.imageUrl ?? item.imageUrls?.[0] ?? item.images?.[0] ?? null,
         flavor: item.flavor ?? '',
         preorder_round_status: item.preorder_round_status || null,
+        preorderRoundName: item.preorder_round_name || '',
         preorderUnavailableReason: item.preorder_unavailable_reason || null,
         preorderMinimumQty: Number(item.preorder_minimum_qty) || 0,
         preorderQuantityReserved: Number(item.preorder_quantity_reserved) || 0,
@@ -675,6 +676,7 @@ onMounted(fetchCart)
                 <!-- Info -->
                 <div class="item-info">
                   <p class="item-name">{{ item.name }}</p>
+                  <p v-if="item.preorderRoundName" class="item-round">รอบ: {{ item.preorderRoundName }}</p>
                   <p v-if="item.flavor" class="item-flavor">รสชาติ: {{ item.flavor }}</p>
                   <p class="item-price-unit">฿{{ Number(item.price).toLocaleString() }} / ชิ้น</p>
                 </div>
@@ -817,6 +819,7 @@ onMounted(fetchCart)
                 <!-- Info -->
                 <div class="item-info">
                   <p class="item-name">{{ item.name }}</p>
+                  <p v-if="item.preorderRoundName" class="item-round">รอบ: {{ item.preorderRoundName }}</p>
                   <p v-if="item.flavor" class="item-flavor">รสชาติ: {{ item.flavor }}</p>
                   <p class="item-price-unit">฿{{ Number(item.price).toLocaleString() }} / ชิ้น</p>
                 </div>
@@ -940,7 +943,12 @@ onMounted(fetchCart)
               </div>
             </div>
 
+            <p v-if="activeCartView === 'preorder'" class="preorder-auto-note">
+              เมื่อแอดมินปิดรอบพรีออเดอร์ ระบบจะสร้างออเดอร์ให้อัตโนมัติ ไม่ต้องกดสั่งซื้อหรือชำระเงินจากหน้านี้
+            </p>
+
             <button
+              v-else
               class="btn-checkout"
               :disabled="selectedActiveItems.length === 0 || isCheckingOut"
               @click="checkout"
@@ -1000,6 +1008,7 @@ onMounted(fetchCart)
       </div>
 
       <button
+        v-if="activeCartView !== 'preorder'"
         class="mobile-checkout-bar__btn"
         :disabled="selectedActiveItems.length === 0 || isCheckingOut"
         @click="checkout"
@@ -1433,6 +1442,16 @@ onMounted(fetchCart)
   word-break: break-word;
   overflow-wrap: break-word;
 }
+.item-round {
+  display: inline-block;
+  margin: 0 0 0.2rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  background: #fff1e8;
+  color: #d56639;
+  font-size: 0.72rem;
+  font-weight: 800;
+}
 .item-flavor {
   margin: 0 0 0.15rem;
   font-size: 0.74rem;
@@ -1585,6 +1604,17 @@ onMounted(fetchCart)
   color: var(--muted);
 }
 
+.preorder-auto-note {
+  margin: 0 0 0.8rem;
+  padding: 0.7rem 0.85rem;
+  border-radius: 10px;
+  background: #fff7f3;
+  border: 1px solid #ffe3d5;
+  color: #a2623f;
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1.5;
+}
 .btn-checkout {
   width: 100%;
   display: flex;

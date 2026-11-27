@@ -112,6 +112,7 @@ const cartBump = ref(false)
 const orderNotifDot = ref('') // 'red' | 'green' | ''
 const selectedProduct = ref(null)
 const selectedFlavor = ref('')
+const selectedRoundFilter = ref(null) // round_id ที่ลูกค้ากดเลือกจากการ์ดรอบพรีออเดอร์ด้านบน
 const selectedPreviewIndex = ref(0)
 const detailQty = ref(1)
 const detailDescriptionExpanded = ref(false)
@@ -383,6 +384,16 @@ const fetchProducts = async () => {
           : p.preorder_round_id != null
             ? Number(p.preorder_round_id)
             : null,
+      preorderRounds: Array.isArray(p.preorderRounds)
+        ? p.preorderRounds.map((r) => ({
+            roundId: Number(r.roundId),
+            name: r.name || `รอบที่ ${r.roundId}`,
+            startDate: r.startDate || null,
+            endDate: r.endDate || null,
+            price: Number(r.price) > 0 ? Number(r.price) : null,
+            chinaShippingFeeThb: Number(r.chinaShippingFeeThb) || 0,
+          }))
+        : [],
       preorderEnabled: Boolean(p.preorderEnabled ?? p.isPreorder ?? false),
       readyToShipEnabled:
         p.readyToShipEnabled != null || p.isReadyToShip != null
@@ -544,6 +555,44 @@ function flyToCart(sourceEl, imageUrl) {
   })
 }
 
+// ── เลือกรอบพรีออเดอร์ (กรณีแอดมินเปิดหลายรอบพร้อมกัน) ──
+function getProductRounds(product) {
+  return Array.isArray(product?.preorderRounds) ? product.preorderRounds : []
+}
+
+// มีหลายรอบเปิดพร้อมกันแต่ลูกค้ายังไม่ได้กดเลือกรอบจากการ์ดด้านบน → ยังใส่ตะกร้าไม่ได้
+function needsRoundChoice(product) {
+  return (
+    getEffectiveItemType(product) === 'preorder' &&
+    !product?._round &&
+    getProductRounds(product).length > 1 &&
+    selectedRoundFilter.value == null
+  )
+}
+
+function getChosenRound(product) {
+  // การ์ดในแท็บพรีออเดอร์ผูกกับรอบของตัวเองอยู่แล้ว (_round)
+  if (product?._round) return product._round
+  const rounds = getProductRounds(product)
+  if (rounds.length === 0) return null
+  if (selectedRoundFilter.value != null) {
+    const picked = rounds.find((r) => Number(r.roundId) === Number(selectedRoundFilter.value))
+    if (picked) return picked
+  }
+  if (product?.preorderRoundId != null) {
+    const byDefault = rounds.find((r) => Number(r.roundId) === Number(product.preorderRoundId))
+    if (byDefault) return byDefault
+  }
+  return rounds[0]
+}
+
+// กดการ์ดรอบ → แสดงเฉพาะสินค้าในรอบนั้น / กดซ้ำเพื่อดูทุกรอบ
+function toggleRoundFilter(roundId) {
+  const id = Number(roundId)
+  selectedRoundFilter.value = Number(selectedRoundFilter.value) === id ? null : id
+  currentPage.value = 1
+}
+
 // ── ADD TO CART ──
 const addToCart = async (product, flavor = '', qty = 1, sourceEvent = null) => {
   const user = currentUser.value
@@ -559,6 +608,13 @@ const addToCart = async (product, flavor = '', qty = 1, sourceEvent = null) => {
   }
 
   const hasFlavors = Array.isArray(product.flavors) && product.flavors.length > 0
+
+  // มีหลายรอบเปิดพร้อมกัน → ต้องกดเลือกรอบจากการ์ดด้านบนก่อน
+  if (needsRoundChoice(product)) {
+    showNotice('กรุณาเลือกรอบพรีออเดอร์ด้านบนก่อนหยิบใส่ตะกร้า', 'warn')
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+    return
+  }
 
   const flavorToAdd = String(flavor || '').trim() || product.flavors?.[0] || ''
   const qtyToAdd = Math.max(1, Number(qty) || 1)
@@ -598,6 +654,14 @@ const addToCart = async (product, flavor = '', qty = 1, sourceEvent = null) => {
       qty: qtyToAdd,
       item_type: itemType,
       flavor: flavorToAdd,
+    }
+
+    if (itemType === 'preorder') {
+      const chosenRound = getChosenRound(product)
+      if (chosenRound) {
+        payload.round_id = chosenRound.roundId
+        if (chosenRound.price) payload.round_price = chosenRound.price
+      }
     }
 
     const res = await fetch(`${API_BASE_URL}/cart`, {
@@ -895,6 +959,8 @@ function getProductPrice(product) {
   }
 
   if (itemType === 'preorder') {
+    const roundPrice = Number(getChosenRound(product)?.price)
+    if (Number.isFinite(roundPrice) && roundPrice > 0) return roundPrice
     const preorderPrice = Number(product.preorderPrice)
     if (Number.isFinite(preorderPrice) && preorderPrice > 0) return preorderPrice
   }
@@ -974,6 +1040,37 @@ const filteredProducts = computed(() => {
 
   if (activeTab.value === 'พรีออเดอร์') {
     list = list.filter((p) => p.isPreorder)
+    // แยกสินค้าเป็นรายการต่อรอบ: สินค้าที่อยู่หลายรอบจะปรากฏในทุกรอบของมัน
+    const entries = []
+    for (const p of list) {
+      const rounds = getProductRounds(p)
+      if (rounds.length === 0) {
+        entries.push(p)
+        continue
+      }
+      for (const r of rounds) {
+        entries.push({
+          ...p,
+          _round: r,
+          _key: `${p.id}-${r.roundId}`,
+          preorderRoundId: r.roundId,
+          preorderPrice: r.price || p.preorderPrice,
+          chinaShippingFeeThb: r.chinaShippingFeeThb || p.chinaShippingFeeThb,
+        })
+      }
+    }
+    const roundOrder = new Map(
+      activePreorderRounds.value.map((r, index) => [Number(r.round_id), index]),
+    )
+    const orderOf = (entry) =>
+      entry._round ? (roundOrder.get(Number(entry._round.roundId)) ?? 999) : 1000
+    list = entries
+      .map((entry, index) => ({ entry, index }))
+      .sort((x, y) => orderOf(x.entry) - orderOf(y.entry) || x.index - y.index)
+      .map(({ entry }) => entry)
+    if (selectedRoundFilter.value != null) {
+      list = list.filter((p) => Number(p._round?.roundId) === Number(selectedRoundFilter.value))
+    }
   } else if (activeTab.value === 'พร้อมส่ง') {
     list = list.filter((p) => p.isReadyToShip)
   } else if (activeTab.value === 'หน้าหลัก') {
@@ -1060,6 +1157,22 @@ const paginationItems = computed(() => {
 const paginatedProducts = computed(() => {
   const start = (currentPage.value - 1) * itemsPerPage
   return filteredProducts.value.slice(start, start + itemsPerPage)
+})
+
+// จัดกลุ่มสินค้าในหน้าปัจจุบันตามรอบพรีออเดอร์ (แท็บอื่นมีกลุ่มเดียวไม่มีหัวข้อ)
+const productGroups = computed(() => {
+  const groups = []
+  for (const product of paginatedProducts.value) {
+    const round = activeTab.value === 'พรีออเดอร์' ? product._round || null : null
+    const key = round ? `round-${round.roundId}` : 'all'
+    let group = groups[groups.length - 1]
+    if (!group || group.key !== key) {
+      group = { key, round, items: [] }
+      groups.push(group)
+    }
+    group.items.push(product)
+  }
+  return groups
 })
 
 function goToPage(page) {
@@ -1496,8 +1609,21 @@ onMounted(async () => {
 
       <div v-if="activeTab === 'พรีออเดอร์' && activePreorderRounds.length > 0" class="preorder-rounds-container">
         <h3 class="rounds-title">📢 ประกาศ: รอบพรีออเดอร์ที่กำลังเปิดรับ</h3>
+        <p class="rounds-hint">
+          {{ selectedRoundFilter != null ? 'กำลังแสดงสินค้าเฉพาะรอบที่เลือก (กดรอบเดิมอีกครั้งเพื่อดูทุกรอบ)' : 'สินค้าแยกตามรอบด้านล่าง หรือกดเลือกรอบเพื่อดูเฉพาะรอบนั้น' }}
+        </p>
         <div class="rounds-grid">
-          <div v-for="round in activePreorderRounds" :key="round.round_id" class="round-card">
+          <div
+            v-for="round in activePreorderRounds"
+            :key="round.round_id"
+            :class="['round-card', 'round-card--clickable', { 'round-card--active': Number(selectedRoundFilter) === Number(round.round_id) }]"
+            role="button"
+            tabindex="0"
+            :aria-pressed="Number(selectedRoundFilter) === Number(round.round_id)"
+            @click="toggleRoundFilter(round.round_id)"
+            @keydown.enter.prevent="toggleRoundFilter(round.round_id)"
+            @keydown.space.prevent="toggleRoundFilter(round.round_id)"
+          >
             <div class="round-header">
               <h4 class="round-name">{{ round.round_name }}</h4>
               <span class="round-status badge--active">กำลังเปิดรับ</span>
@@ -1523,10 +1649,16 @@ onMounted(async () => {
         ไม่พบรอบสินค้าพรีออเดอร์ที่เปิดในขณะนี้
       </div>
 
-      <div v-else class="product-grid">
+      <div v-else class="product-groups">
+       <section v-for="group in productGroups" :key="group.key" class="product-group">
+        <h3 v-if="group.round" class="round-group-title">
+          <span class="round-group-title__name">{{ group.round.name }}</span>
+          <span class="round-group-title__meta">ปิดรอบ {{ formatDateTime(group.round.endDate) }}</span>
+        </h3>
+       <div class="product-grid">
         <article
-          v-for="product in paginatedProducts"
-          :key="product.id"
+          v-for="product in group.items"
+          :key="product._key || product.id"
           class="product-card"
           role="button"
           tabindex="0"
@@ -1611,6 +1743,8 @@ onMounted(async () => {
             </button>
           </div>
         </article>
+       </div>
+       </section>
       </div>
 
       <div v-if="totalPages > 1" class="pagination">
@@ -2835,6 +2969,30 @@ onMounted(async () => {
 }
 
 /* ── PRODUCT GRID ── */
+.product-group + .product-group {
+  margin-top: 1.6rem;
+}
+.round-group-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.3rem 0.8rem;
+  margin: 0 0 0.8rem;
+  padding: 0.55rem 0.9rem;
+  border-left: 4px solid #f1a17f;
+  border-radius: 8px;
+  background: #fff7f3;
+}
+.round-group-title__name {
+  font-size: 1.05rem;
+  font-weight: 800;
+  color: #d56639;
+}
+.round-group-title__meta {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #a2623f;
+}
 .product-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
@@ -4033,6 +4191,19 @@ onMounted(async () => {
   padding: 1.1rem;
   box-shadow: 0 4px 12px rgba(213, 102, 57, 0.06);
   transition: transform 0.2s, box-shadow 0.2s;
+}
+.round-card--clickable {
+  cursor: pointer;
+}
+.round-card--active {
+  border-color: #f1a17f;
+  background: #fff7f3;
+  box-shadow: 0 0 0 3px rgba(241, 161, 127, 0.3);
+}
+.rounds-hint {
+  margin: -0.2rem 0 0.8rem;
+  font-size: 0.82rem;
+  color: #a2623f;
 }
 .round-card:hover {
   transform: translateY(-2px);
