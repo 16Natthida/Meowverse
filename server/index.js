@@ -2285,6 +2285,18 @@ async function ensureAdminSchema() {
     ADD COLUMN IF NOT EXISTS split_seq INT NULL
   `)
 
+  // One cart checkout can create several round-specific orders. This additive
+  // key links those child orders to the single payment submission.
+  await pool.query(`
+    ALTER TABLE orders
+    ADD COLUMN IF NOT EXISTS checkout_group_id VARCHAR(64) NULL
+  `)
+
+  await pool.query(`
+    ALTER TABLE payment
+    ADD COLUMN IF NOT EXISTS checkout_group_id VARCHAR(64) NULL
+  `)
+
   await pool.query(`
     ALTER TABLE orders
     MODIFY COLUMN status ENUM(
@@ -5361,6 +5373,7 @@ app.post(
     // 1. ตรวจสอบข้อมูล Order เดิมเพื่อยอดเงินและประเภท พร้อมสถานะ
     const [orderRows] = await connection.query(
       `SELECT total_amount, shipping_fee, import_fee_total, Order_type, status,
+              checkout_group_id,
               COALESCE(split_parent_order_id, 0) AS split_parent_order_id,
               EXISTS(
                 SELECT 1
@@ -5381,6 +5394,33 @@ app.post(
     }
 
     const orderData = orderRows[0]
+    if (orderData.checkout_group_id) {
+      const [groupTotals] = await connection.query(
+        `SELECT COALESCE(SUM(total_amount), 0) AS total_amount,
+                COALESCE(SUM(shipping_fee), 0) AS shipping_fee
+         FROM orders
+         WHERE checkout_group_id = ?
+           AND LOWER(COALESCE(status, '')) <> 'cancelled'`,
+        [orderData.checkout_group_id],
+      )
+      orderData.total_amount = Number(groupTotals[0]?.total_amount || orderData.total_amount)
+      orderData.shipping_fee = Number(groupTotals[0]?.shipping_fee || orderData.shipping_fee)
+    }
+    const roundScope = orderData.checkout_group_id ? 'o.checkout_group_id = ?' : 'o.order_id = ?'
+    const [closedRoundRows] = await connection.query(
+      `SELECT r.round_name
+       FROM order_details od
+       JOIN orders o ON o.order_id = od.order_id
+       JOIN preorder_rounds r ON r.round_id = od.preorder_round_id
+       WHERE ${roundScope}
+         AND LOWER(r.status) IN ('closed', 'archived')
+       LIMIT 1`,
+      [orderData.checkout_group_id || order_id],
+    )
+    if (closedRoundRows.length > 0) {
+      await connection.rollback()
+      return res.status(409).json({ error: `Preorder round "${closedRoundRows[0].round_name}" is closed and cannot be paid` })
+    }
     const normalizedOrderType = String(orderData.Order_type || '').trim().toLowerCase()
     const normalizedOrderStatus = String(orderData.status || '')
       .trim()
@@ -5415,7 +5455,7 @@ app.post(
         (Number(orderData.import_fee_total) > 0 && !['Paid', 'Ready_to_Ship'].includes(orderData.status)))
 
     if (
-      String(orderData.Order_type || '').toLowerCase() === 'preorder' &&
+      String(orderData.Order_type || '').toLowerCase() === 'legacy-preorder' &&
       Number(orderData.has_open_preorder_round) === 1
     ) {
       await connection.rollback()
@@ -5488,9 +5528,9 @@ app.post(
       ])
     }
     await connection.query(
-      `INSERT INTO payment (order_id, type, amount, slip_img, Slip_date, status, payment_method)
-       VALUES (?, ?, ?, ?, NOW(), 'Pending', ?)`,
-      [order_id, paymentType, paymentAmount, slip_url, payment_method || null],
+      `INSERT INTO payment (order_id, type, amount, slip_img, Slip_date, status, payment_method, checkout_group_id)
+       VALUES (?, ?, ?, ?, NOW(), 'Pending', ?, ?)`,
+      [order_id, paymentType, paymentAmount, slip_url, payment_method || null, orderData.checkout_group_id || null],
     )
     // ถ้าเป็นรอบ 2 ของ preorder หรือ retry รอบ 2 ให้เปลี่ยน Order_type เป็น Pending_import
     // แก้ไขใน index.js (ฟังก์ชันส่งสลิปโอนเงิน)
@@ -9143,6 +9183,210 @@ app.get(
     }
   },
 )
+
+// GET /api/admin/preorder-summary
+// Read-only report: all aggregates are based on order_details. Payment status
+// is resolved with a scalar subquery so multiple payment attempts cannot
+// multiply item quantities or amounts.
+app.get('/api/admin/preorder-summary', authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    const includeCancelled = String(req.query.includeCancelled || '').toLowerCase() === 'true'
+    const includeDetails = String(req.query.includeDetails || '').toLowerCase() === 'true'
+    const roundId = Number(req.query.roundId)
+    const productId = Number(req.query.productId)
+    const search = String(req.query.search || '').trim()
+    const orderStatus = String(req.query.orderStatus || '').trim().toLowerCase()
+    const paymentStatus = String(req.query.paymentStatus || '').trim().toLowerCase()
+
+    const conditions = ['od.preorder_round_id IS NOT NULL', 'od.qty > 0']
+    const params = []
+    if (!includeCancelled) conditions.push("LOWER(COALESCE(o.status, '')) <> 'cancelled'")
+    if (Number.isInteger(roundId) && roundId > 0) {
+      conditions.push('od.preorder_round_id = ?')
+      params.push(roundId)
+    }
+    if (Number.isInteger(productId) && productId > 0) {
+      conditions.push('od.prod_id = ?')
+      params.push(productId)
+    }
+    if (orderStatus) {
+      conditions.push("LOWER(COALESCE(o.status, '')) = ?")
+      params.push(orderStatus)
+    }
+    if (paymentStatus) {
+      conditions.push(`COALESCE((
+        SELECT LOWER(COALESCE(pay_filter.status, ''))
+        FROM payment pay_filter
+        WHERE pay_filter.order_id = o.order_id
+          AND pay_filter.type IN ('Order_fee', 'Ready pay')
+        ORDER BY pay_filter.pay_id DESC
+        LIMIT 1
+      ), 'unpaid') = ?`)
+      params.push(paymentStatus)
+    }
+    if (search) {
+      const searchPattern = `%${search}%`
+      conditions.push(
+        '(a.username LIKE ? OR CAST(o.user_id AS CHAR) LIKE ? OR a.full_name LIKE ? OR p.sku LIKE ? OR p.prod_name LIKE ?)',
+      )
+      params.push(searchPattern, searchPattern, searchPattern, searchPattern, searchPattern)
+    }
+
+    const whereClause = conditions.join(' AND ')
+    const imageSql = `(
+      SELECT pi.image_url
+      FROM product_images pi
+      WHERE pi.prod_id = od.prod_id
+      ORDER BY pi.sort_order ASC, pi.img_id ASC
+      LIMIT 1
+    )`
+    const latestPaymentSql = `COALESCE((
+      SELECT pay.status
+      FROM payment pay
+      WHERE pay.order_id = o.order_id
+        AND pay.type IN ('Order_fee', 'Ready pay')
+      ORDER BY pay.pay_id DESC
+      LIMIT 1
+    ), 'Unpaid')`
+
+    const productQuery = `
+      SELECT od.preorder_round_id AS round_id,
+        COALESCE(pr.round_name, CONCAT('รอบ #', od.preorder_round_id)) AS round_name,
+        pr.status AS round_status, pr.start_date, pr.end_date,
+        od.prod_id, COALESCE(p.sku, '') AS sku,
+        COALESCE(p.prod_name, CONCAT('สินค้า #', od.prod_id)) AS product_name,
+        ${imageSql} AS image_url,
+        COUNT(DISTINCT od.order_id) AS order_count,
+        COUNT(DISTINCT o.user_id) AS member_count,
+        SUM(od.qty) AS total_qty,
+        COALESCE(SUM(COALESCE(od.Price, 0) * od.qty), 0) AS total_amount,
+        COUNT(DISTINCT NULLIF(TRIM(COALESCE(od.flavor, '')), '')) AS option_count,
+        GROUP_CONCAT(DISTINCT NULLIF(TRIM(CONCAT_WS(' / ', NULLIF(od.flavor, ''), NULLIF(od.pack_size, ''))), '') ORDER BY od.flavor, od.pack_size SEPARATOR ', ') AS options
+      FROM order_details od
+      INNER JOIN orders o ON o.order_id = od.order_id
+      LEFT JOIN accounts a ON a.user_id = o.user_id
+      LEFT JOIN products p ON p.prod_id = od.prod_id
+      LEFT JOIN preorder_rounds pr ON pr.round_id = od.preorder_round_id
+      WHERE ${whereClause}
+      GROUP BY od.preorder_round_id, pr.round_name, pr.status, pr.start_date, pr.end_date,
+        od.prod_id, p.sku, p.prod_name
+      ORDER BY od.preorder_round_id DESC, total_qty DESC, product_name ASC
+    `
+    const summaryQuery = `
+      SELECT COUNT(DISTINCT od.prod_id) AS product_count,
+        COUNT(DISTINCT o.user_id) AS member_count,
+        COUNT(DISTINCT od.order_id) AS order_count,
+        COUNT(DISTINCT od.preorder_round_id) AS round_count,
+        COALESCE(SUM(od.qty), 0) AS total_qty,
+        COALESCE(SUM(COALESCE(od.Price, 0) * od.qty), 0) AS total_amount
+      FROM order_details od
+      INNER JOIN orders o ON o.order_id = od.order_id
+      LEFT JOIN accounts a ON a.user_id = o.user_id
+      LEFT JOIN products p ON p.prod_id = od.prod_id
+      WHERE ${whereClause}
+    `
+
+    const [productResult, summaryResult] = await Promise.all([
+      pool.query(productQuery, params),
+      pool.query(summaryQuery, params),
+    ])
+
+    let detailRows = []
+    if (includeDetails) {
+      const detailQuery = `
+        SELECT od.detail_id, od.preorder_round_id AS round_id,
+          COALESCE(pr.round_name, CONCAT('รอบ #', od.preorder_round_id)) AS round_name,
+          od.prod_id, COALESCE(p.sku, '') AS sku,
+          COALESCE(p.prod_name, CONCAT('สินค้า #', od.prod_id)) AS product_name,
+          o.order_id, o.user_id,
+          COALESCE(a.username, CONCAT('USER-', o.user_id)) AS member_code,
+          COALESCE(a.full_name, o.customer_name_snapshot, '-') AS member_name,
+          COALESCE(od.flavor, '') AS flavor, COALESCE(od.pack_size, '') AS pack_size,
+          COALESCE(od.qty, 0) AS qty, COALESCE(od.Price, 0) AS unit_price,
+          COALESCE(od.Price, 0) * COALESCE(od.qty, 0) AS line_total,
+          o.Order_date AS order_date, COALESCE(o.status, 'Pending') AS order_status,
+          ${latestPaymentSql} AS payment_status
+        FROM order_details od
+        INNER JOIN orders o ON o.order_id = od.order_id
+        LEFT JOIN accounts a ON a.user_id = o.user_id
+        LEFT JOIN products p ON p.prod_id = od.prod_id
+        LEFT JOIN preorder_rounds pr ON pr.round_id = od.preorder_round_id
+        WHERE ${whereClause}
+        ORDER BY o.Order_date DESC, o.order_id DESC, od.detail_id DESC
+      `
+      const [rows] = await pool.query(detailQuery, params)
+      detailRows = rows
+    }
+
+    const [roundOptions] = await pool.query(`
+      SELECT DISTINCT od.preorder_round_id AS round_id,
+        COALESCE(pr.round_name, CONCAT('รอบ #', od.preorder_round_id)) AS round_name,
+        pr.status AS round_status, pr.start_date, pr.end_date
+      FROM order_details od
+      LEFT JOIN preorder_rounds pr ON pr.round_id = od.preorder_round_id
+      WHERE od.preorder_round_id IS NOT NULL AND od.qty > 0
+      ORDER BY od.preorder_round_id DESC
+    `)
+    const [productOptions] = await pool.query(`
+      SELECT DISTINCT od.prod_id, COALESCE(p.sku, '') AS sku,
+        COALESCE(p.prod_name, CONCAT('สินค้า #', od.prod_id)) AS product_name
+      FROM order_details od
+      LEFT JOIN products p ON p.prod_id = od.prod_id
+      WHERE od.preorder_round_id IS NOT NULL AND od.qty > 0
+      ORDER BY product_name ASC, od.prod_id ASC
+    `)
+
+    const summary = summaryResult[0][0] || {}
+    const products = productResult[0].map((row) => ({
+      round_id: Number(row.round_id) || null,
+      round_name: row.round_name || '-', round_status: row.round_status || 'unknown',
+      start_date: row.start_date || null, end_date: row.end_date || null,
+      prod_id: Number(row.prod_id) || null, sku: row.sku || '',
+      product_name: row.product_name || '-', image_url: row.image_url || '',
+      order_count: Number(row.order_count) || 0, member_count: Number(row.member_count) || 0,
+      total_qty: Number(row.total_qty) || 0, total_amount: Number(row.total_amount) || 0,
+      option_count: Number(row.option_count) || 0, options: row.options || '',
+    }))
+
+    res.json({
+      summary: {
+        product_count: Number(summary.product_count) || 0,
+        member_count: Number(summary.member_count) || 0,
+        order_count: Number(summary.order_count) || 0,
+        round_count: Number(summary.round_count) || 0,
+        total_qty: Number(summary.total_qty) || 0,
+        total_amount: Number(summary.total_amount) || 0,
+      },
+      products,
+      details: detailRows.map((row) => ({
+        detail_id: Number(row.detail_id) || null, round_id: Number(row.round_id) || null,
+        round_name: row.round_name || '-', prod_id: Number(row.prod_id) || null,
+        sku: row.sku || '', product_name: row.product_name || '-',
+        order_id: Number(row.order_id) || null, user_id: Number(row.user_id) || null,
+        member_code: row.member_code || '-', member_name: row.member_name || '-',
+        flavor: row.flavor || '', pack_size: row.pack_size || '', qty: Number(row.qty) || 0,
+        unit_price: Number(row.unit_price) || 0, line_total: Number(row.line_total) || 0,
+        order_date: row.order_date || null, order_status: row.order_status || 'Pending',
+        payment_status: row.payment_status || 'Unpaid',
+      })),
+      filterOptions: {
+        rounds: roundOptions.map((row) => ({
+          round_id: Number(row.round_id) || null, round_name: row.round_name || '-',
+          round_status: row.round_status || 'unknown', start_date: row.start_date || null,
+          end_date: row.end_date || null,
+        })),
+        products: productOptions.map((row) => ({
+          prod_id: Number(row.prod_id) || null, sku: row.sku || '',
+          product_name: row.product_name || '-',
+        })),
+        orderStatuses: ['pending', 'slip_submitted', 'paid', 'wait_for_import_fee', 'pending_import', 'pending_import_fee', 'import_slip_submitted', 'ready_to_ship', 'shipped', 'delivered', 'partially_received', 'missing', 'delayed', 'cancelled', 'invalid slip', 'invalid_slip', 'invalid import slip'],
+        paymentStatuses: ['unpaid', 'pending', 'approved', 'rejected'],
+      },
+    })
+  } catch (error) {
+    sendServerError(res, error)
+  }
+})
 
 // GET /api/admin/users
 // ดึงรายชื่อ users ทั้งหมด

@@ -2,6 +2,7 @@
 // Clean order router for checkout, listing, details, and import-fee updates.
 
 import express from 'express'
+import { randomUUID } from 'node:crypto'
 import { getShippingFeeSettings } from './shippingFees.js'
 import { getFlavorPrice } from './productPricing.js'
 import { getBelowMinimumCartIds } from './preorderCartEligibility.js'
@@ -182,12 +183,16 @@ function getFlavorList(value) {
 
   try {
     const parsed = JSON.parse(text)
-    if (Array.isArray(parsed)) return parsed.map((item) => String(item || '').trim()).filter(Boolean)
+    if (Array.isArray(parsed))
+      return parsed.map((item) => String(item || '').trim()).filter(Boolean)
   } catch {
     // Fall back to line/comma separated input.
   }
 
-  return text.split(/\r?\n|,/).map((item) => item.trim()).filter(Boolean)
+  return text
+    .split(/\r?\n|,/)
+    .map((item) => item.trim())
+    .filter(Boolean)
 }
 
 async function adjustReadyStock(connection, item, deltaQty) {
@@ -298,7 +303,7 @@ async function validatePreorderRound(connection, roundId) {
   if (!roundId) return { ok: true }
 
   const [rows] = await connection.query(
-    `SELECT round_id, round_name, status FROM preorder_rounds WHERE round_id = ? LIMIT 1`,
+    `SELECT round_id, round_name, status, end_date FROM preorder_rounds WHERE round_id = ? LIMIT 1`,
     [roundId],
   )
 
@@ -310,8 +315,13 @@ async function validatePreorderRound(connection, roundId) {
     .trim()
     .toLowerCase()
   const roundName = rows[0].round_name || `รอบ #${roundId}`
+  const isPastEndDate = rows[0].end_date && new Date(rows[0].end_date).getTime() < Date.now()
 
-  if (['active', 'open'].includes(status)) {
+  if (['closed', 'archived'].includes(status) || isPastEndDate) {
+    return { ok: false, error: `Preorder round "${roundName}" is closed and cannot be paid` }
+  }
+
+  if (['legacy-active'].includes(status)) {
     return {
       ok: false,
       error: `รอบพรีออเดอร์ "${roundName}" ยังเปิดรับออเดอร์อยู่ ไม่สามารถยืนยันออเดอร์ได้จนกว่ารอบจะปิด`,
@@ -350,7 +360,9 @@ router.post('/checkout-preview', async (req, res) => {
     const belowMinimumIds = await getBelowMinimumCartIds(connection, selectedCartIds)
     if (belowMinimumIds.size > 0) {
       await connection.rollback()
-      return res.status(409).json({ error: '??????????????????? ?????????????????????? ?????????????????????????' })
+      return res
+        .status(409)
+        .json({ error: '??????????????????? ?????????????????????? ?????????????????????????' })
     }
 
     const placeholders = selectedCartIds.map(() => '?').join(',')
@@ -363,7 +375,9 @@ router.post('/checkout-preview', async (req, res) => {
          c.item_type,
          c.flavor,
          c.pack_size,
-         c.preorder_round_id,
+         COALESCE(c.preorder_round_id,
+           CASE WHEN c.preorder_round_id IS NOT NULL OR c.round_id IS NOT NULL THEN c.round_id END
+         ) AS preorder_round_id,
          c.round_price,
          p.prod_name AS name,
          p.stock_qty AS stock,
@@ -372,17 +386,24 @@ router.post('/checkout-preview', async (req, res) => {
          p.flavor_prices AS flavorPrices,
          p.ready_to_ship_enabled AS readyToShipEnabled,
          p.preorder_enabled AS preorderEnabled,
+         r.round_name AS preorder_round_name,
+         r.status AS preorder_round_status,
+         r.end_date AS preorder_round_end_date,
          COALESCE(prp.china_shipping_fee_thb, 0) AS china_shipping_fee_thb,
          COALESCE(
            NULLIF(c.round_price, 0),
            CASE
              WHEN COALESCE(NULLIF(c.item_type, ''), CASE
-               WHEN c.preorder_round_id IS NOT NULL THEN 'preorder'
+               WHEN COALESCE(c.preorder_round_id,
+                 CASE WHEN c.preorder_round_id IS NOT NULL OR c.round_id IS NOT NULL THEN c.round_id END
+               ) IS NOT NULL THEN 'preorder'
                WHEN p.ready_to_ship_enabled = 1 THEN 'ready-to-ship'
                WHEN p.preorder_enabled = 1 THEN 'preorder'
                ELSE NULL
              END) = 'preorder' THEN CASE
-               WHEN c.preorder_round_id IS NOT NULL THEN COALESCE(NULLIF(prp.round_price, 0), NULLIF(p.preorder_price, 0), NULLIF(p.base_price, 0))
+               WHEN COALESCE(c.preorder_round_id,
+                 CASE WHEN c.preorder_round_id IS NOT NULL OR c.round_id IS NOT NULL THEN c.round_id END
+               ) IS NOT NULL THEN COALESCE(NULLIF(prp.round_price, 0), NULLIF(p.preorder_price, 0), NULLIF(p.base_price, 0))
                ELSE COALESCE(
                  (
                    SELECT prp2.round_price
@@ -403,8 +424,12 @@ router.post('/checkout-preview', async (req, res) => {
        FROM cart c
        LEFT JOIN products p ON p.prod_id = c.prod_id
        LEFT JOIN preorder_round_products prp
-         ON prp.round_id = c.preorder_round_id AND prp.prod_id = c.prod_id
-       LEFT JOIN preorder_rounds r ON r.round_id = c.preorder_round_id
+         ON prp.round_id = COALESCE(c.preorder_round_id,
+           CASE WHEN c.preorder_round_id IS NOT NULL OR c.round_id IS NOT NULL THEN c.round_id END
+         ) AND prp.prod_id = c.prod_id
+       LEFT JOIN preorder_rounds r ON r.round_id = COALESCE(c.preorder_round_id,
+         CASE WHEN c.preorder_round_id IS NOT NULL OR c.round_id IS NOT NULL THEN c.round_id END
+       )
        WHERE c.user_id = ? AND c.cart_id IN (${placeholders})
        ORDER BY c.cart_id`,
       [user_id, ...selectedCartIds],
@@ -460,13 +485,33 @@ router.post('/checkout-preview', async (req, res) => {
       (sum, item) => sum + (Number(item.price) || 0) * Number(item.qty || 0),
       0,
     )
-    const hasPreorder = cartItems.some(
-      isPreorderItem,
-    )
+    const checkoutGroups = new Map()
+    for (const item of cartItems) {
+      const key = isPreorderItem(item)
+        ? `preorder:${item.preorder_round_id ?? 'unknown'}`
+        : 'ready-to-ship'
+      const group = checkoutGroups.get(key) || {
+        key,
+        preorder_round_id: item.preorder_round_id == null ? null : Number(item.preorder_round_id),
+        round_name:
+          item.preorder_round_name ||
+          (isPreorderItem(item) ? `รอบ #${item.preorder_round_id}` : 'สินค้าพร้อมส่ง'),
+        item_count: 0,
+        subtotal: 0,
+        china_shipping_total: 0,
+      }
+      group.item_count += Number(item.qty || 0)
+      group.subtotal += (Number(item.price) || 0) * Number(item.qty || 0)
+      group.china_shipping_total +=
+        (Number(item.china_shipping_fee_thb) || 0) * Number(item.qty || 0)
+      checkoutGroups.set(key, group)
+    }
+    const hasPreorder = cartItems.some(isPreorderItem)
     const orderType = hasPreorder ? 'Preorder' : 'Ready'
     const chinaShippingTotalThb = await calculateChinaShippingTotal(mergedItems, connection)
-    const shippingFee = await getShippingFee(cartItems, connection)
-    const totalAmount = subtotalAmount + (hasPreorder ? chinaShippingTotalThb : shippingFee)
+    const readyItems = cartItems.filter((item) => !isPreorderItem(item))
+    const shippingFee = readyItems.length > 0 ? await getShippingFee(readyItems, connection) : 0
+    const totalAmount = subtotalAmount + chinaShippingTotalThb + shippingFee
 
     await connection.commit()
 
@@ -479,6 +524,7 @@ router.post('/checkout-preview', async (req, res) => {
       total_amount: totalAmount,
       china_shipping_total_thb: chinaShippingTotalThb,
       item_count: cartItems.length,
+      groups: [...checkoutGroups.values()],
     })
   } catch (err) {
     await connection.rollback()
@@ -527,7 +573,9 @@ router.post('/confirm-payment', async (req, res) => {
     const belowMinimumIds = await getBelowMinimumCartIds(connection, selectedCartIds)
     if (belowMinimumIds.size > 0) {
       await connection.rollback()
-      return res.status(409).json({ error: '??????????????????? ?????????????????????? ?????????????????????????' })
+      return res
+        .status(409)
+        .json({ error: '??????????????????? ?????????????????????? ?????????????????????????' })
     }
 
     const placeholders = selectedCartIds.map(() => '?').join(',')
@@ -540,7 +588,9 @@ router.post('/confirm-payment', async (req, res) => {
          c.item_type,
          c.flavor,
          c.pack_size,
-         c.preorder_round_id,
+         COALESCE(c.preorder_round_id,
+           CASE WHEN c.preorder_round_id IS NOT NULL OR c.round_id IS NOT NULL THEN c.round_id END
+         ) AS preorder_round_id,
          c.round_price,
          p.prod_name AS name,
          p.stock_qty AS stock,
@@ -554,12 +604,16 @@ router.post('/confirm-payment', async (req, res) => {
            NULLIF(c.round_price, 0),
            CASE
              WHEN COALESCE(NULLIF(c.item_type, ''), CASE
-               WHEN c.preorder_round_id IS NOT NULL THEN 'preorder'
+               WHEN COALESCE(c.preorder_round_id,
+                 CASE WHEN c.preorder_round_id IS NOT NULL OR c.round_id IS NOT NULL THEN c.round_id END
+               ) IS NOT NULL THEN 'preorder'
                WHEN p.ready_to_ship_enabled = 1 THEN 'ready-to-ship'
                WHEN p.preorder_enabled = 1 THEN 'preorder'
                ELSE NULL
              END) = 'preorder' THEN CASE
-               WHEN c.preorder_round_id IS NOT NULL THEN COALESCE(NULLIF(prp.round_price, 0), NULLIF(p.preorder_price, 0), NULLIF(p.base_price, 0))
+               WHEN COALESCE(c.preorder_round_id,
+                 CASE WHEN c.preorder_round_id IS NOT NULL OR c.round_id IS NOT NULL THEN c.round_id END
+               ) IS NOT NULL THEN COALESCE(NULLIF(prp.round_price, 0), NULLIF(p.preorder_price, 0), NULLIF(p.base_price, 0))
                ELSE COALESCE(
                  (
                    SELECT prp2.round_price
@@ -580,8 +634,12 @@ router.post('/confirm-payment', async (req, res) => {
        FROM cart c
        LEFT JOIN products p ON p.prod_id = c.prod_id
        LEFT JOIN preorder_round_products prp
-         ON prp.round_id = c.preorder_round_id AND prp.prod_id = c.prod_id
-       LEFT JOIN preorder_rounds r ON r.round_id = c.preorder_round_id
+         ON prp.round_id = COALESCE(c.preorder_round_id,
+           CASE WHEN c.preorder_round_id IS NOT NULL OR c.round_id IS NOT NULL THEN c.round_id END
+         ) AND prp.prod_id = c.prod_id
+       LEFT JOIN preorder_rounds r ON r.round_id = COALESCE(c.preorder_round_id,
+         CASE WHEN c.preorder_round_id IS NOT NULL OR c.round_id IS NOT NULL THEN c.round_id END
+       )
        WHERE c.user_id = ? AND c.cart_id IN (${placeholders})
        ORDER BY c.cart_id`,
       [user_id, ...selectedCartIds],
@@ -640,9 +698,7 @@ router.post('/confirm-payment', async (req, res) => {
       (sum, item) => sum + (Number(item.price) || 0) * Number(item.qty || 0),
       0,
     )
-    const hasPreorder = mergedItems.some(
-      isPreorderItem,
-    )
+    const hasPreorder = mergedItems.some(isPreorderItem)
     const chinaShippingBreakdown = await calculateChinaShippingBreakdown(mergedItems, connection)
     const chinaShippingTotalThb = chinaShippingBreakdown.total
     // ถ้าเป็นการชำระรอบ 2 (import fee) ให้ตั้ง orderType = 'Pending_import'
@@ -658,11 +714,12 @@ router.post('/confirm-payment', async (req, res) => {
     // ออเดอร์ "พร้อมส่ง" (Ready) ต้องชำระเงินภายในเวลาที่กำหนด ไม่งั้นระบบจะยกเลิกให้อัตโนมัติ
     const readyDeadline =
       orderType === 'Ready' ? new Date(Date.now() + READY_RESERVATION_WINDOW_MS) : null
+    const checkoutGroupId = randomUUID()
     const [orderResult] = await connection.query(
       `INSERT INTO orders
          (user_id, total_amount, shipping_fee, status, Order_type, deadline,
-          china_shipping_total_thb)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          china_shipping_total_thb, checkout_group_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         user_id,
         totalAmount,
@@ -671,6 +728,7 @@ router.post('/confirm-payment', async (req, res) => {
         orderType,
         readyDeadline,
         chinaShippingTotalThb,
+        checkoutGroupId,
       ],
     )
 
@@ -742,7 +800,8 @@ router.post('/confirm-payment', async (req, res) => {
     // ออเดอร์ "พร้อมส่ง" ต้องตัดสต็อกทันทีตอนสร้างออเดอร์ (ไม่ต้องรอแนบสลิป)
     // เพื่อจองสินค้าไว้ตลอดช่วงเวลานับถอยหลัง 1 ชั่วโมง (READY_RESERVATION_WINDOW_MS)
     // หากสต็อกไม่พอ ให้ rollback ทั้งออเดอร์ทันที
-    if (orderType === 'Ready') {
+    const hasReadyItems = mergedItems.some((item) => getEffectiveItemType(item) === 'ready-to-ship')
+    if (orderType === 'Ready' || hasReadyItems) {
       const stockResult = await deductReadyOrderStock(connection, orderId)
       if (!stockResult.ok) {
         await connection.rollback()
@@ -751,13 +810,79 @@ router.post('/confirm-payment', async (req, res) => {
 
       // ลบรายการที่เพิ่งสั่งซื้อออกจากตะกร้าทันที เพื่อไม่ให้กดสั่งซื้อรายการเดิมซ้ำ
       // (ไม่ต้องรอให้แนบสลิปก่อนเหมือนเดิม เพราะออเดอร์ถูกสร้างจริงและตัดสต็อกไปแล้ว)
-      if (selectedCartIds.length > 0) {
-        const cartPlaceholders = selectedCartIds.map(() => '?').join(',')
+      const readyCartIds = cartItems
+        .filter((item) => getEffectiveItemType(item) === 'ready-to-ship')
+        .map((item) => Number(item.cart_id))
+        .filter(Boolean)
+      if (readyCartIds.length > 0) {
+        const cartPlaceholders = readyCartIds.map(() => '?').join(',')
         await connection.query(
           `DELETE FROM cart WHERE user_id = ? AND cart_id IN (${cartPlaceholders})`,
-          [user_id, ...selectedCartIds],
+          [user_id, ...readyCartIds],
         )
       }
+    }
+
+    const groupedItems = []
+    const groupedMap = new Map()
+    mergedItems.forEach((item, index) => {
+      const key = isPreorderItem(item)
+        ? `preorder:${item.preorder_round_id ?? 'unknown'}`
+        : 'ready-to-ship'
+      let group = groupedMap.get(key)
+      if (!group) {
+        group = {
+          key,
+          isPreorder: isPreorderItem(item),
+          roundId: item.preorder_round_id || null,
+          items: [],
+          subtotal: 0,
+          chinaShipping: 0,
+        }
+        groupedMap.set(key, group)
+        groupedItems.push(group)
+      }
+      group.items.push(item)
+      group.subtotal += (Number(item.price) || 0) * Number(item.qty || 0)
+      group.chinaShipping += Number(chinaShippingBreakdown.itemFees[index] || 0)
+    })
+    const orderIds = [Number(orderId)]
+    for (const [index, group] of groupedItems.entries()) {
+      const groupShipping = await getShippingFee(group.items, connection)
+      const groupTotal = group.subtotal + (group.isPreorder ? group.chinaShipping : groupShipping)
+      const groupType = group.isPreorder ? 'Preorder' : 'Ready'
+      if (index === 0) {
+        await connection.query(
+          `UPDATE orders SET total_amount = ?, shipping_fee = ?, Order_type = ?, china_shipping_total_thb = ?, checkout_group_id = ? WHERE order_id = ?`,
+          [groupTotal, groupShipping, groupType, group.chinaShipping, checkoutGroupId, orderId],
+        )
+        continue
+      }
+      const childDeadline =
+        groupType === 'Ready' ? new Date(Date.now() + READY_RESERVATION_WINDOW_MS) : null
+      const [childResult] = await connection.query(
+        `INSERT INTO orders (user_id, total_amount, shipping_fee, status, Order_type, deadline, china_shipping_total_thb, checkout_group_id) VALUES (?, ?, ?, 'Pending', ?, ?, ?, ?)`,
+        [
+          user_id,
+          groupTotal,
+          groupShipping,
+          groupType,
+          childDeadline,
+          group.chinaShipping,
+          checkoutGroupId,
+        ],
+      )
+      const childOrderId = Number(childResult.insertId)
+      orderIds.push(childOrderId)
+      await connection.query(
+        `UPDATE order_details SET order_id = ? WHERE order_id = ? AND COALESCE(preorder_round_id, 0) = COALESCE(?, 0) AND COALESCE(item_type, '') = ?`,
+        [
+          childOrderId,
+          orderId,
+          group.roundId,
+          groupType === 'Preorder' ? 'preorder' : 'ready-to-ship',
+        ],
+      )
     }
 
     await connection.commit()
@@ -765,6 +890,8 @@ router.post('/confirm-payment', async (req, res) => {
     res.status(201).json({
       message: 'สร้างออเดอร์สำเร็จ',
       order_id: orderId,
+      order_ids: orderIds,
+      checkout_group_id: checkoutGroupId,
       order_type: orderType,
       subtotal_amount: subtotalAmount,
       shipping_fee: shippingFee,
@@ -1101,7 +1228,11 @@ router.patch('/:order_id/confirm-receipt', async (req, res) => {
       return res.status(403).json({ error: 'ไม่มีสิทธิ์ยืนยันออเดอร์นี้' })
     }
 
-    if (String(order.status || '').trim().toLowerCase() !== 'shipped') {
+    if (
+      String(order.status || '')
+        .trim()
+        .toLowerCase() !== 'shipped'
+    ) {
       await connection.rollback()
       return res.status(409).json({ error: 'ออเดอร์นี้ยังไม่อยู่ในสถานะจัดส่งแล้ว' })
     }
@@ -1264,7 +1395,10 @@ COALESCE(
     const missingAmount = detailRows.reduce((sum, item) => {
       const orderedQty = Number(item.qty || 0)
       const receivedQty = item.received_qty != null ? Number(item.received_qty) : orderedQty
-      const isMissing = String(item.arrival_status || '').trim().toLowerCase() === 'missing'
+      const isMissing =
+        String(item.arrival_status || '')
+          .trim()
+          .toLowerCase() === 'missing'
       return isMissing
         ? sum + Math.max(orderedQty - receivedQty, 0) * Number(item.unit_price || 0)
         : sum
@@ -1273,11 +1407,14 @@ COALESCE(
     const missingItems = detailRows.reduce((sum, item) => {
       const orderedQty = Number(item.qty || 0)
       const receivedQty = item.received_qty != null ? Number(item.received_qty) : orderedQty
-      return sum + (
-        orderedQty > receivedQty &&
-        String(item.arrival_status || '').trim().toLowerCase() === 'missing'
+      return (
+        sum +
+        (orderedQty > receivedQty &&
+        String(item.arrival_status || '')
+          .trim()
+          .toLowerCase() === 'missing'
           ? 1
-          : 0
+          : 0)
       )
     }, 0)
 
@@ -1338,14 +1475,17 @@ router.patch('/:order_id/import-fee', async (req, res) => {
     }
 
     // Distribute the total fee by ordered quantity, not by line count.
-    const totalOrderedQty = detailRows.reduce((sum, row) => sum + Math.max(Number(row.qty) || 0, 0), 0)
+    const totalOrderedQty = detailRows.reduce(
+      (sum, row) => sum + Math.max(Number(row.qty) || 0, 0),
+      0,
+    )
     let allocatedFee = 0
     for (const [index, row] of detailRows.entries()) {
       const isLast = index === detailRows.length - 1
       const perItemFee = isLast
         ? Math.max(Math.round((importFee - allocatedFee) * 100) / 100, 0)
         : Math.round(
-            (importFee * (Math.max(Number(row.qty) || 0, 0) / (totalOrderedQty || 1))) * 100,
+            importFee * (Math.max(Number(row.qty) || 0, 0) / (totalOrderedQty || 1)) * 100,
           ) / 100
       allocatedFee += isLast ? 0 : perItemFee
       await connection.query('UPDATE order_details SET Import_fee = ? WHERE detail_id = ?', [
@@ -1615,7 +1755,10 @@ router.patch('/:order_id/reject-slip', async (req, res) => {
     // ตั้งแต่ตอนสร้างออเดอร์ และยังต้องจองต่อไปจนกว่าลูกค้าจะยกเลิกเอง หรือหมดเวลา
     // นับถอยหลัง (ซึ่ง autoCancelExpiredReadyOrders จะเป็นคนคืนสต็อกให้ตอนนั้น)
 
-    await connection.query('UPDATE orders SET status = ? WHERE order_id = ?', [nextStatus, order_id])
+    await connection.query('UPDATE orders SET status = ? WHERE order_id = ?', [
+      nextStatus,
+      order_id,
+    ])
     await connection.commit()
 
     res.json({ success: true, order_id: Number(order_id), status: nextStatus })

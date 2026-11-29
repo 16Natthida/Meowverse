@@ -133,13 +133,18 @@ const fetchCart = async () => {
         price: Number(item.price ?? item.basePrice ?? item.unit_price ?? 0),
         image: item.image ?? item.imageUrl ?? item.imageUrls?.[0] ?? item.images?.[0] ?? null,
         flavor: item.flavor ?? '',
+        roundId: item.preorder_round_id ?? item.round_id ?? null,
         preorder_round_status: item.preorder_round_status || null,
         preorderRoundName: item.preorder_round_name || '',
         preorderUnavailableReason: item.preorder_unavailable_reason || null,
         preorderMinimumQty: Number(item.preorder_minimum_qty) || 0,
         preorderQuantityReserved: Number(item.preorder_quantity_reserved) || 0,
         preorderMinimumStatus: item.preorder_minimum_status || 'no-minimum',
-        isPreorder: Boolean(item.pre_item_id) || item.item_type === 'preorder',
+        isPreorder:
+          Boolean(item.pre_item_id) ||
+          item.item_type === 'preorder' ||
+          item.preorder_round_id != null ||
+          item.round_id != null,
         stock: Number(item.stock ?? 999),
         preorderRemaining:
           item.preorder_remaining == null
@@ -266,6 +271,30 @@ const preorderItems = computed(() => {
   return cartItems.value.filter((item) => item.isPreorder)
 })
 
+const preorderGroups = computed(() => {
+  const groups = new Map()
+  preorderItems.value.forEach((item) => {
+    const key = item.roundId == null ? 'unknown' : `round:${item.roundId}`
+    if (!groups.has(key)) {
+      const name = item.preorderRoundName || `รอบพรีออเดอร์ #${item.roundId ?? '-'}`
+      groups.set(key, {
+        key,
+        name,
+        items: [],
+        isSpecial: /พิเศษ|special/i.test(name),
+        isMain: /หลัก|ปกติ|preorder\s*round/i.test(name),
+      })
+    }
+    groups.get(key).items.push(item)
+  })
+
+  return [...groups.values()].sort((a, b) => {
+    if (a.isSpecial !== b.isSpecial) return a.isSpecial ? -1 : 1
+    if (a.isMain !== b.isMain) return a.isMain ? -1 : 1
+    return String(a.name).localeCompare(String(b.name), 'th')
+  })
+})
+
 const belowMinimumItems = computed(() => {
   return preorderItems.value.filter((item) => item.preorderMinimumStatus === 'not-reached')
 })
@@ -309,6 +338,21 @@ const selectedActiveItems = computed(() =>
 const activeSubtotal = computed(() =>
   selectedActiveItems.value.reduce((sum, item) => sum + item.price * item.qty, 0),
 )
+const activeRoundTotals = computed(() => {
+  if (activeCartView.value !== 'preorder') return []
+
+  return preorderGroups.value
+    .map((group) => ({
+      ...group,
+      subtotal: selectedActiveItems.value
+        .filter((item) => {
+          const itemKey = item.roundId == null ? 'unknown' : `round:${item.roundId}`
+          return itemKey === group.key
+        })
+        .reduce((sum, item) => sum + item.price * item.qty, 0),
+    }))
+    .filter((group) => group.subtotal > 0)
+})
 const activeLabel = computed(() =>
   activeCartView.value === 'preorder' ? 'ยอดพรีออเดอร์ที่เลือก' : 'ยอดพร้อมส่งที่เลือก',
 )
@@ -782,9 +826,22 @@ onMounted(fetchCart)
           >
             <h3 class="item-section-title">สินค้าพรีออเดอร์</h3>
 
+            <template v-for="group in preorderGroups" :key="group.key">
+              <div class="preorder-round-heading">
+                <h4 class="preorder-round-heading__title">
+                  {{ group.isSpecial ? 'รอบพิเศษ' : group.isMain ? 'รอบหลัก' : group.name }}
+                </h4>
+                <span
+                  v-if="group.name !== (group.isSpecial ? 'รอบพิเศษ' : group.isMain ? 'รอบหลัก' : group.name)"
+                  class="preorder-round-heading__name"
+                >
+                  {{ group.name }}
+                </span>
+              </div>
+
             <transition-group name="list" tag="div" class="item-list">
               <div
-                v-for="item in preorderItems"
+                v-for="item in group.items"
                 :key="item.cart_id"
                 :class="['cart-item', { 'cart-item--deleting': deletingId === item.cart_id }]"
               >
@@ -912,6 +969,7 @@ onMounted(fetchCart)
                 </button>
               </div>
             </transition-group>
+            </template>
           </div>
         </div>
 
@@ -937,7 +995,14 @@ onMounted(fetchCart)
             </h3>
 
             <div class="summary-rows">
-              <div class="summary-row">
+              <template v-if="activeCartView === 'preorder' && activeRoundTotals.length">
+                <div v-for="group in activeRoundTotals" :key="`summary-${group.key}`" class="summary-row summary-row--round">
+                  <span>{{ group.name }}</span>
+                  <span class="summary-round-price">฿{{ group.subtotal.toLocaleString() }}</span>
+                </div>
+                <div class="summary-divider"></div>
+              </template>
+              <div class="summary-row summary-row--total">
                 <span>{{ activeLabel }}</span>
                 <span class="total-price">฿{{ activeSubtotal.toLocaleString() }}</span>
               </div>
@@ -1315,6 +1380,25 @@ onMounted(fetchCart)
   flex-direction: column;
   gap: 0.7rem;
 }
+.preorder-round-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 0.55rem;
+  margin: 0.35rem 0;
+  padding-left: 0.7rem;
+  border-left: 3px solid #cda2fb;
+}
+.preorder-round-heading__title {
+  margin: 0;
+  color: var(--primary-dark);
+  font-size: 0.95rem;
+  font-weight: 900;
+}
+.preorder-round-heading__name {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 700;
+}
 
 .cart-item {
   display: flex;
@@ -1582,6 +1666,19 @@ onMounted(fetchCart)
   font-size: 0.88rem;
   font-weight: 700;
   color: var(--muted);
+}
+.summary-row--round {
+  gap: 0.75rem;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid #eadff5;
+  border-radius: 8px;
+  background: #fcf9ff;
+  font-size: 0.8rem;
+}
+.summary-round-price {
+  flex-shrink: 0;
+  color: var(--primary-dark);
+  font-weight: 900;
 }
 .summary-row--total {
   color: var(--primary-dark);
