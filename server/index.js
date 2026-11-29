@@ -5407,19 +5407,19 @@ app.post(
       orderData.shipping_fee = Number(groupTotals[0]?.shipping_fee || orderData.shipping_fee)
     }
     const roundScope = orderData.checkout_group_id ? 'o.checkout_group_id = ?' : 'o.order_id = ?'
-    const [closedRoundRows] = await connection.query(
+    const [archivedRoundRows] = await connection.query(
       `SELECT r.round_name
        FROM order_details od
        JOIN orders o ON o.order_id = od.order_id
        JOIN preorder_rounds r ON r.round_id = od.preorder_round_id
        WHERE ${roundScope}
-         AND LOWER(r.status) IN ('closed', 'archived')
+         AND LOWER(r.status) = 'archived'
        LIMIT 1`,
       [orderData.checkout_group_id || order_id],
     )
-    if (closedRoundRows.length > 0) {
+    if (archivedRoundRows.length > 0) {
       await connection.rollback()
-      return res.status(409).json({ error: `Preorder round "${closedRoundRows[0].round_name}" is closed and cannot be paid` })
+      return res.status(409).json({ error: `Preorder round "${archivedRoundRows[0].round_name}" is archived and cannot be paid` })
     }
     const normalizedOrderType = String(orderData.Order_type || '').trim().toLowerCase()
     const normalizedOrderStatus = String(orderData.status || '')

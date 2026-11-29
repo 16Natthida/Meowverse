@@ -295,9 +295,7 @@ function resolveReopenedOrderStatus(orderRow) {
 }
 
 /**
- * ตรวจสอบสถานะของรอบพรีออเดอร์ก่อนแปลงเป็นออเดอร์
- * อนุญาตเฉพาะเมื่อรอบ "closed" (ปิดรับแล้ว พร้อมยืนยัน)
- * บล็อกถ้ารอบยัง "active" (ยังรับออเดอร์อยู่) หรือ "archived"
+ * ตรวจสอบสถานะรอบพรีออเดอร์ก่อนสร้างออเดอร์ใหม่
  */
 async function validatePreorderRound(connection, roundId) {
   if (!roundId) return { ok: true }
@@ -317,8 +315,12 @@ async function validatePreorderRound(connection, roundId) {
   const roundName = rows[0].round_name || `รอบ #${roundId}`
   const isPastEndDate = rows[0].end_date && new Date(rows[0].end_date).getTime() < Date.now()
 
-  if (['closed', 'archived'].includes(status) || isPastEndDate) {
-    return { ok: false, error: `Preorder round "${roundName}" is closed and cannot be paid` }
+  if (status === 'archived') {
+    return { ok: false, error: `รอบพรีออเดอร์ "${roundName}" ถูกเก็บถาวรแล้ว ไม่สามารถสร้างออเดอร์ใหม่ได้` }
+  }
+
+  if (status === 'closed' || isPastEndDate) {
+    return { ok: false, error: `รอบพรีออเดอร์ "${roundName}" ปิดรับแล้ว ไม่สามารถสร้างออเดอร์ใหม่ได้` }
   }
 
   if (['legacy-active'].includes(status)) {
@@ -327,11 +329,7 @@ async function validatePreorderRound(connection, roundId) {
       error: `รอบพรีออเดอร์ "${roundName}" ยังเปิดรับออเดอร์อยู่ ไม่สามารถยืนยันออเดอร์ได้จนกว่ารอบจะปิด`,
     }
   }
-  if (status === 'archived') {
-    return { ok: false, error: `รอบพรีออเดอร์ "${roundName}" ถูกเก็บถาวรแล้ว ไม่สามารถสั่งซื้อได้` }
-  }
 
-  // status === 'closed' → ผ่าน สามารถยืนยันออเดอร์ได้
   return { ok: true }
 }
 
@@ -715,13 +713,19 @@ router.post('/confirm-payment', async (req, res) => {
     const readyDeadline =
       orderType === 'Ready' ? new Date(Date.now() + READY_RESERVATION_WINDOW_MS) : null
     const checkoutGroupId = randomUUID()
+    const [customerRows] = await connection.query(
+      'SELECT full_name FROM accounts WHERE user_id = ? LIMIT 1',
+      [user_id],
+    )
+    const customerNameSnapshot = customerRows[0]?.full_name || null
     const [orderResult] = await connection.query(
       `INSERT INTO orders
-         (user_id, total_amount, shipping_fee, status, Order_type, deadline,
+         (user_id, customer_name_snapshot, total_amount, shipping_fee, status, Order_type, deadline,
           china_shipping_total_thb, checkout_group_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         user_id,
+        customerNameSnapshot,
         totalAmount,
         shippingFee,
         'Pending',
@@ -861,9 +865,10 @@ router.post('/confirm-payment', async (req, res) => {
       const childDeadline =
         groupType === 'Ready' ? new Date(Date.now() + READY_RESERVATION_WINDOW_MS) : null
       const [childResult] = await connection.query(
-        `INSERT INTO orders (user_id, total_amount, shipping_fee, status, Order_type, deadline, china_shipping_total_thb, checkout_group_id) VALUES (?, ?, ?, 'Pending', ?, ?, ?, ?)`,
+        `INSERT INTO orders (user_id, customer_name_snapshot, total_amount, shipping_fee, status, Order_type, deadline, china_shipping_total_thb, checkout_group_id) VALUES (?, ?, ?, ?, 'Pending', ?, ?, ?, ?)`,
         [
           user_id,
+          customerNameSnapshot,
           groupTotal,
           groupShipping,
           groupType,
