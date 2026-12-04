@@ -1,10 +1,16 @@
 import { hasAuthSession } from '@/composables/useAuth'
 import { createRouter, createWebHistory } from 'vue-router'
 import LoginView from '../views/LoginView.vue'
+import LineCallbackView from '../views/LineCallbackView.vue'
+import LineAddFriendView from '../views/LineAddFriendView.vue'
+import LineRegistrationView from '../views/LineRegistrationView.vue'
+import LineRegistrationStatusView from '../views/LineRegistrationStatusView.vue'
 import UserDashboard from '../views/User/UserDashboard.vue'
 import AdminDashboard from '../views/Admin/AdminDashboard.vue'
 import AdminHomeView from '../views/Admin/HomeView.vue'
 import SettingsView from '../views/Admin/SettingsView.vue'
+import RegistrationRequests from '../views/Admin/RegistrationRequests.vue'
+import LineMembersStatus from '../views/Admin/LineMembersStatus.vue'
 import { GUIDE_ENABLED } from '../config/guide'
 
 const router = createRouter({
@@ -38,6 +44,26 @@ const router = createRouter({
       path: '/login',
       name: 'login',
       component: LoginView,
+    },
+    {
+      path: '/line/callback',
+      name: 'line-callback',
+      component: LineCallbackView,
+    },
+    {
+      path: '/line/add-friend',
+      name: 'line-add-friend',
+      component: LineAddFriendView,
+    },
+    {
+      path: '/register-line',
+      name: 'line-registration',
+      component: LineRegistrationView,
+    },
+    {
+      path: '/register-line/status',
+      name: 'line-registration-status',
+      component: LineRegistrationStatusView,
     },
     {
       path: '/preorder-payment/:orderId',
@@ -204,6 +230,18 @@ const router = createRouter({
       path: '/admin/users',
       name: 'admin-users',
       component: () => import('../views/Admin/UsersManagement.vue'),
+      meta: { requiresAuth: true, roles: ['admin'] },
+    },
+    {
+      path: '/admin/registrations',
+      name: 'admin-registrations',
+      component: RegistrationRequests,
+      meta: { requiresAuth: true, roles: ['admin'] },
+    },
+    {
+      path: '/admin/line-members',
+      name: 'admin-line-members',
+      component: LineMembersStatus,
       meta: { requiresAuth: true, roles: ['admin'] },
     },
     {

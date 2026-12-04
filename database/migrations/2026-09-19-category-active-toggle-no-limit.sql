@@ -15,7 +15,15 @@
 -- by hand is optional.
 -- =====================================================================
 
-ALTER TABLE categories
-  ADD COLUMN IF NOT EXISTS is_active TINYINT(1) NOT NULL DEFAULT 1;
+SET @sql := (
+  SELECT IF(COUNT(*) = 0,
+    'ALTER TABLE categories ADD COLUMN is_active TINYINT(1) NOT NULL DEFAULT 1',
+    'SELECT 1')
+  FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'categories' AND COLUMN_NAME = 'is_active'
+);
+PREPARE stmt FROM @sql;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
 
 UPDATE categories SET is_active = 1 WHERE is_active IS NULL;

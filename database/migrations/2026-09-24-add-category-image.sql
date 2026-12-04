@@ -10,5 +10,13 @@
 -- by hand is optional.
 -- =====================================================================
 
-ALTER TABLE categories
-  ADD COLUMN IF NOT EXISTS cat_image VARCHAR(255) DEFAULT NULL;
+SET @sql := (
+  SELECT IF(COUNT(*) = 0,
+    'ALTER TABLE categories ADD COLUMN cat_image VARCHAR(255) DEFAULT NULL',
+    'SELECT 1')
+  FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'categories' AND COLUMN_NAME = 'cat_image'
+);
+PREPARE stmt FROM @sql;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;

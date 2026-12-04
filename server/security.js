@@ -156,6 +156,13 @@ export const loginRateLimiter = createLimiter({
   message: 'พยายามเข้าสู่ระบบบ่อยเกินไป กรุณารอ 15 นาทีแล้วลองใหม่',
 })
 
+// LINE OAuth เป็น endpoint สาธารณะ จึงจำกัดแยกจาก login ด้วยรหัสผ่าน
+export const lineLoginRateLimiter = createLimiter({
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
+  message: 'ขอเข้าสู่ระบบด้วย LINE บ่อยเกินไป กรุณารอสักครู่แล้วลองใหม่',
+})
+
 // สมัครสมาชิกได้ 10 ครั้ง / ชั่วโมง / IP
 export const registerRateLimiter = createLimiter({
   windowMs: 60 * 60 * 1000,

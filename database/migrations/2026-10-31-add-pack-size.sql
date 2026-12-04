@@ -1,11 +1,23 @@
 -- Safe, additive migration for import-fee grouping.
 -- Existing rows remain NULL and are shown as "ไม่ระบุขนาด"; no value is
 -- inferred from product or flavor names.
-ALTER TABLE order_details
-  ADD COLUMN IF NOT EXISTS pack_size VARCHAR(50) DEFAULT NULL;
+SET @sql := (
+  SELECT IF(COUNT(*) = 0,
+    'ALTER TABLE order_details ADD COLUMN pack_size VARCHAR(50) DEFAULT NULL',
+    'SELECT 1')
+  FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'order_details' AND COLUMN_NAME = 'pack_size'
+);
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
-ALTER TABLE cart
-  ADD COLUMN IF NOT EXISTS pack_size VARCHAR(50) DEFAULT NULL;
+SET @sql := (
+  SELECT IF(COUNT(*) = 0,
+    'ALTER TABLE cart ADD COLUMN pack_size VARCHAR(50) DEFAULT NULL',
+    'SELECT 1')
+  FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'cart' AND COLUMN_NAME = 'pack_size'
+);
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
 CREATE TABLE IF NOT EXISTS preorder_import_fee_settings (
   round_id INT NOT NULL,

@@ -13,6 +13,7 @@ const PROFILE_STORAGE_KEY = 'meowverse-admin-profile'
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api'
 const defaultLogoImageUrl = ''
 const logoImage = ref('')
+const pendingRegistrationCount = ref(0)
 
 const profileEditorOpen = ref(false)
 const avatarInputRef = ref(null)
@@ -29,7 +30,11 @@ const profileForm = reactive({
   avatar: '',
 })
 
-const isStandaloneRoute = computed(() => route.path === '/login')
+const isStandaloneRoute = computed(() =>
+  ['/login', '/line/callback', '/line/add-friend', '/register-line', '/register-line/status'].includes(
+    route.path,
+  ),
+)
 const isAdminRoute = computed(() => route.path.startsWith('/admin'))
 
 // ── เมนู "รายการยอดขาย" แบบขยาย/ย่อ แยกย่อยเป็นทั้งหมด / พร้อมส่ง / พรีออเดอร์ ──
@@ -163,6 +168,17 @@ async function fetchLogoSettings() {
   }
 }
 
+async function fetchPendingRegistrationCount() {
+  if (!route.path.startsWith('/admin')) return
+  try {
+    const response = await fetch(`${API_BASE_URL}/registration/admin/registrations?status=pending&page=1&pageSize=1`)
+    const data = await response.json().catch(() => null)
+    pendingRegistrationCount.value = response.ok && data?.success ? Number(data.total || 0) : 0
+  } catch {
+    pendingRegistrationCount.value = 0
+  }
+}
+
 function handleLogoUpdated() {
   fetchLogoSettings()
 }
@@ -244,8 +260,14 @@ function goBack() {
 onMounted(() => {
   loadProfile()
   fetchLogoSettings()
+  fetchPendingRegistrationCount()
   window.addEventListener('meowverse:logo-updated', handleLogoUpdated)
 })
+
+watch(
+  () => route.path,
+  () => fetchPendingRegistrationCount(),
+)
 
 onUnmounted(() => {
   window.removeEventListener('meowverse:logo-updated', handleLogoUpdated)
@@ -383,6 +405,10 @@ onUnmounted(() => {
             <RouterLink to="/admin/qrcodes">
               <span class="menu-icon"><svg class="menu-icon-svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg></span>
               <span class="menu-label">ตั้งค่าการชำระเงิน</span>
+            </RouterLink>
+            <RouterLink to="/admin/registrations">
+              <span class="menu-icon"><svg class="menu-icon-svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4z"/><path d="M8 9h8M8 13h5"/><path d="m16 16 2 2 3-3"/></svg></span>
+              <span class="menu-label">คำขอสมัครสมาชิก <span v-if="pendingRegistrationCount" class="menu-count">({{ pendingRegistrationCount }})</span></span>
             </RouterLink>
             <RouterLink to="/admin/users">
               <span class="menu-icon"><svg class="menu-icon-svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span>

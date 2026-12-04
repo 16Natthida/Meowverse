@@ -20,8 +20,14 @@ CREATE TABLE IF NOT EXISTS preorder_import_fee_confirmations (
   KEY idx_preorder_import_fee_confirmations_round (round_id, fee_segment)
 ) ENGINE=InnoDB;
 
-ALTER TABLE preorder_import_fee_confirmations
-  ADD COLUMN IF NOT EXISTS confirmation_source VARCHAR(30) NOT NULL DEFAULT 'admin';
+SET @sql := (
+  SELECT IF(COUNT(*) = 0,
+    'ALTER TABLE preorder_import_fee_confirmations ADD COLUMN confirmation_source VARCHAR(30) NOT NULL DEFAULT ''admin''',
+    'SELECT 1')
+  FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'preorder_import_fee_confirmations' AND COLUMN_NAME = 'confirmation_source'
+);
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
 CREATE TABLE IF NOT EXISTS preorder_import_fee_history (
   history_id BIGINT NOT NULL AUTO_INCREMENT,

@@ -11,12 +11,12 @@ import {
   assertAuthConfig,
   authenticateToken,
   authorizeApiRequest,
+  buildLoginResponse,
   ensureAuthSchema,
   requireAdmin,
   requireOwnership,
   revokeAllUserTokens,
   revokeToken,
-  signAccessToken,
 } from './auth.js'
 import {
   apiErrorHandler,
@@ -33,6 +33,9 @@ import {
   uploadsStaticOptions,
   validatePassword,
 } from './security.js'
+import { isPlausiblePhoneNumber, normalizePhoneNumber } from './accountUtils.js'
+import { createLineLoginRouter, ensureLineLoginSchema } from './lineLogin.js'
+import { createLineRegistrationRouter, ensureLineRegistrationSchema } from './lineRegistration.js'
 import cartRouter from './cart.js'
 import orderRouter, { deleteOrder, restoreReadyOrderStock } from './order.js'
 import shippingRouter from './shipping.js'
@@ -109,7 +112,7 @@ const pool = mysql.createPool({
   password: process.env.DB_PASSWORD || '',
   database: process.env.DB_NAME || 'meowverse',
   waitForConnections: true,
-  connectionLimit: 100,
+  connectionLimit: Number(process.env.DB_CONNECTION_LIMIT) || 10,
   queueLimit: 0,
 })
 
@@ -1003,6 +1006,8 @@ app.use('/api', authorizeApiRequest)
 // user ทั่วไปเข้าถึงได้เฉพาะออเดอร์ของตัวเอง (admin ผ่านได้ทุกออเดอร์)
 app.param('order_id', requireOwnership('orders', 'order_id', 'ไม่พบออเดอร์ที่ระบุ'))
 
+app.use('/api/auth/line', createLineLoginRouter({ db: pool }))
+app.use('/api/registration', createLineRegistrationRouter({ db: pool }))
 app.use('/api/cart', cartRouter)
 app.use('/api/orders', orderRouter)
 app.use('/api/admin', shippingRouter)
@@ -1032,12 +1037,13 @@ app.get('/api/shipping-providers', async (_req, res) => {
 const MAX_LOGIN_ATTEMPTS = 10
 const LOGIN_LOCKOUT_MS = 10 * 60 * 1000 // 10 นาที
 
-// เก็บสถานะการพยายาม login ไว้ใน memory ต่อ 1 username
-// รูปแบบ: username -> { count, lockedUntil }
+// เก็บสถานะการพยายาม login ไว้ใน memory ต่อ 1 รหัสสมาชิก/เบอร์โทร
+// รูปแบบ: identifier -> { count, lockedUntil }
 const loginAttemptsStore = new Map()
 
-function getLoginAttemptKey(username) {
-  return String(username || '').trim().toLowerCase()
+function getLoginAttemptKey(identifier) {
+  const normalizedPhone = normalizePhoneNumber(identifier)
+  return normalizedPhone || String(identifier || '').trim().toLowerCase()
 }
 
 function getLoginLockStatus(username) {
@@ -1099,7 +1105,7 @@ function respondFailedLogin(res, username) {
 
   return res.status(401).json({
     success: false,
-    error: 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง',
+    error: 'รหัสสมาชิก/เบอร์โทรหรือรหัสผ่านไม่ถูกต้อง',
   })
 }
 
@@ -1109,30 +1115,66 @@ function clearLoginAttempts(username) {
 
 async function handleLoginRequest(req, res) {
   const { username, password } = req.body || {}
+  const identifier = String(username || '').trim()
+  const loginAttemptKey = getLoginAttemptKey(identifier)
 
   if (!username || !password) {
     return res.status(400).json({
       success: false,
-      error: 'กรุณากรอกชื่อผู้ใช้และรหัสผ่าน',
+      error: 'กรุณากรอกรหัสสมาชิกหรือเบอร์โทร และรหัสผ่าน',
     })
   }
 
-  const lockStatus = getLoginLockStatus(username)
+  const lockStatus = getLoginLockStatus(loginAttemptKey)
   if (lockStatus.locked) {
     return res.status(429).json(buildLockedLoginResponse(lockStatus.remainingMs))
   }
 
   try {
-    const [rows] = await pool.query(
-      'SELECT user_id, username, role, full_name, password, token_version FROM accounts WHERE username = ? LIMIT 1',
-      [String(username).trim()],
+    let [rows] = await pool.query(
+      `SELECT user_id, username, role, full_name, phone_number, password,
+              token_version, member_status
+       FROM accounts
+       WHERE username = ?
+       LIMIT 1`,
+      [identifier],
     )
 
     if (rows.length === 0) {
-      return respondFailedLogin(res, username)
+      const normalizedPhone = normalizePhoneNumber(identifier)
+      if (normalizedPhone && isPlausiblePhoneNumber(normalizedPhone)) {
+        const [phoneRows] = await pool.query(
+          `SELECT user_id, username, role, full_name, phone_number, password,
+                  token_version, member_status
+           FROM accounts
+           WHERE phone_number_normalized = ?
+           ORDER BY user_id ASC`,
+          [normalizedPhone],
+        )
+
+        if (phoneRows.length > 1) {
+          return res.status(409).json({
+            success: false,
+            error: 'เบอร์โทรนี้ผูกกับหลายบัญชี กรุณาใช้รหัสสมาชิกเข้าสู่ระบบแทน',
+            code: 'DUPLICATE_PHONE_LOGIN',
+          })
+        }
+        rows = phoneRows
+      }
+    }
+
+    if (rows.length === 0) {
+      return respondFailedLogin(res, loginAttemptKey)
     }
 
     const account = rows[0]
+    if (
+      String(account.role || '').toLowerCase() === 'user' &&
+      account.member_status &&
+      String(account.member_status).toLowerCase() !== 'approved'
+    ) {
+      return res.status(403).json({ success: false, error: 'บัญชีนี้ยังไม่ได้รับอนุมัติให้ใช้งาน' })
+    }
     const storedPassword = String(account.password || '')
     const isHashedPassword = /^\$2[aby]\$/.test(storedPassword)
 
@@ -1141,7 +1183,7 @@ async function handleLoginRequest(req, res) {
       : Boolean(storedPassword) && safeEqualStrings(storedPassword, String(password))
 
     if (!isValidPassword) {
-      return respondFailedLogin(res, username)
+      return respondFailedLogin(res, loginAttemptKey)
     }
 
     // บัญชีเก่าที่ยังเก็บรหัสผ่านแบบไม่เข้ารหัส → แปลงเป็น bcrypt ทันทีที่ login สำเร็จ
@@ -1157,24 +1199,11 @@ async function handleLoginRequest(req, res) {
       }
     }
 
-    clearLoginAttempts(username)
+    clearLoginAttempts(loginAttemptKey)
 
     // "จดจำฉัน" → token อายุยาวขึ้น (เฉพาะ user ทั่วไป) — ดู getTokenPolicy ใน server/auth.js
     const remember = req.body?.remember === true || req.body?.remember === 'true'
-    const { token, expiresAt } = signAccessToken(account, { remember })
-
-    return res.json({
-      success: true,
-      token,
-      tokenType: 'Bearer',
-      expiresAt,
-      user: {
-        user_id: account.user_id,
-        username: account.username,
-        role: account.role,
-        full_name: account.full_name,
-      },
-    })
+    return res.json(buildLoginResponse(account, { remember }))
   } catch (error) {
     return sendServerError(res, error, 'error', { success: false })
   }
@@ -1232,7 +1261,7 @@ app.post('/register', registerRateLimiter, async (req, res) => {
 
     const hashedPassword = await bcrypt.hash(String(password), 10)
     await pool.query(
-      'INSERT INTO accounts (username, password, full_name, role) VALUES (?, ?, ?, "User")',
+      'INSERT INTO accounts (username, password, password_set_at, full_name, role) VALUES (?, ?, NOW(), ?, "User")',
       [trimmedUsername, hashedPassword, String(full_name).trim()],
     )
 
@@ -1270,7 +1299,7 @@ app.post('/api/register', registerRateLimiter, async (req, res) => {
 
     const hashedPassword = await bcrypt.hash(String(password), 10)
     await pool.query(
-      'INSERT INTO accounts (username, password, full_name, role) VALUES (?, ?, ?, "User")',
+      'INSERT INTO accounts (username, password, password_set_at, full_name, role) VALUES (?, ?, NOW(), ?, "User")',
       [trimmedUsername, hashedPassword, String(full_name).trim()],
     )
 
@@ -1303,6 +1332,10 @@ app.post('/api/users', authenticateToken, requireAdmin, async (req, res) => {
   }
 
   const trimmedUsername = String(username).trim()
+  const normalizedPhone = normalizePhoneNumber(phone_number)
+  if (!isPlausiblePhoneNumber(normalizedPhone)) {
+    return res.status(400).json({ error: 'รูปแบบเบอร์โทรศัพท์ไม่ถูกต้อง' })
+  }
 
   try {
     const [existing] = await pool.query(
@@ -1313,16 +1346,30 @@ app.post('/api/users', authenticateToken, requireAdmin, async (req, res) => {
       return res.status(409).json({ error: 'ชื่อผู้ใช้นี้มีอยู่แล้ว กรุณาใช้ชื่ออื่น' })
     }
 
+    if (normalizedPhone) {
+      const [duplicatePhones] = await pool.query(
+        'SELECT user_id FROM accounts WHERE phone_number_normalized = ? LIMIT 1',
+        [normalizedPhone],
+      )
+      if (duplicatePhones.length > 0) {
+        return res.status(409).json({ error: 'เบอร์โทรศัพท์นี้ถูกใช้งานแล้ว กรุณาตรวจสอบอีกครั้ง' })
+      }
+    }
+
     const hashedPassword = await bcrypt.hash(String(password), 10)
 
     await pool.query(
-      'INSERT INTO accounts (username, password, role, full_name, phone_number, line_id, notes) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      `INSERT INTO accounts
+        (username, password, password_set_at, role, full_name, phone_number, phone_number_normalized,
+         line_id, notes)
+       VALUES (?, ?, NOW(), ?, ?, ?, ?, ?, ?)`,
       [
         trimmedUsername,
         hashedPassword,
         safeRole,
         String(full_name).trim(),
-        phone_number || null,
+        phone_number ? String(phone_number).trim() : null,
+        normalizedPhone || null,
         line_id || null,
         notes || null,
       ],
@@ -1345,7 +1392,10 @@ app.get('/api/users/me', authenticateToken, async (req, res) => {
     }
 
     const [rows] = await pool.query(
-      'SELECT user_id, username, full_name, phone_number, line_id, notes FROM accounts WHERE user_id = ? LIMIT 1',
+      `SELECT user_id, username, full_name, phone_number, line_id, notes, password_set_at
+       FROM accounts
+       WHERE user_id = ?
+       LIMIT 1`,
       [userId],
     )
 
@@ -1361,9 +1411,53 @@ app.get('/api/users/me', authenticateToken, async (req, res) => {
       phone_number: user.phone_number || '',
       line_id: user.line_id || '',
       notes: user.notes || '',
+      password_set_at: user.password_set_at,
     })
   } catch (error) {
     return sendServerError(res, error)
+  }
+})
+
+app.put('/api/users/me/password', authenticateToken, async (req, res) => {
+  const currentPassword = String(req.body?.current_password || '')
+  const newPassword = String(req.body?.new_password || '')
+  const passwordError = validatePassword(newPassword, { username: req.user?.username })
+  if (passwordError) return res.status(400).json({ success: false, error: passwordError })
+
+  try {
+    const [rows] = await pool.query(
+      `SELECT user_id, username, password, password_set_at, line_user_id
+       FROM accounts WHERE user_id = ? LIMIT 1`,
+      [req.user.id],
+    )
+    if (!rows.length) return res.status(404).json({ success: false, error: 'ไม่พบบัญชีผู้ใช้' })
+
+    const account = rows[0]
+    const freshLineLogin =
+      req.user.authMethod === 'line' &&
+      Number.isFinite(Number(req.user.authTime)) &&
+      Date.now() - Number(req.user.authTime) * 1000 <= 15 * 60 * 1000
+    const firstPasswordSetup = !account.password_set_at && account.line_user_id && freshLineLogin
+
+    if (!firstPasswordSetup) {
+      if (!currentPassword) {
+        return res.status(400).json({ success: false, error: 'กรุณากรอกรหัสผ่านเดิมเพื่อยืนยัน' })
+      }
+      const storedPassword = String(account.password || '')
+      const valid = /^\$2[aby]\$/.test(storedPassword)
+        ? await bcrypt.compare(currentPassword, storedPassword)
+        : Boolean(storedPassword) && safeEqualStrings(storedPassword, currentPassword)
+      if (!valid) return res.status(401).json({ success: false, error: 'รหัสผ่านเดิมไม่ถูกต้อง' })
+    }
+
+    const hashedPassword = await bcrypt.hash(newPassword, 10)
+    await pool.query(
+      `UPDATE accounts SET password = ?, password_set_at = NOW() WHERE user_id = ?`,
+      [hashedPassword, req.user.id],
+    )
+    return res.json({ success: true, message: 'ตั้งรหัสผ่านเรียบร้อยแล้ว' })
+  } catch (error) {
+    return sendServerError(res, error, 'ไม่สามารถตั้งรหัสผ่านได้')
   }
 })
 
@@ -1380,9 +1474,33 @@ app.put('/api/users/me', authenticateToken, async (req, res) => {
       return res.status(400).json({ error: 'Full name is required' })
     }
 
+    const normalizedPhone = normalizePhoneNumber(phone_number)
+    if (!isPlausiblePhoneNumber(normalizedPhone)) {
+      return res.status(400).json({ error: 'รูปแบบเบอร์โทรศัพท์ไม่ถูกต้อง' })
+    }
+
+    if (normalizedPhone) {
+      const [duplicatePhones] = await pool.query(
+        'SELECT user_id FROM accounts WHERE phone_number_normalized = ? AND user_id != ? LIMIT 1',
+        [normalizedPhone, userId],
+      )
+      if (duplicatePhones.length > 0) {
+        return res.status(409).json({ error: 'เบอร์โทรศัพท์นี้ถูกใช้งานโดยบัญชีอื่นแล้ว' })
+      }
+    }
+
     const [result] = await pool.query(
-      'UPDATE accounts SET full_name = ?, phone_number = ?, line_id = ?, notes = ? WHERE user_id = ?',
-      [String(full_name).trim(), phone_number || null, line_id || null, notes || null, userId],
+      `UPDATE accounts
+       SET full_name = ?, phone_number = ?, phone_number_normalized = ?, line_id = ?, notes = ?
+       WHERE user_id = ?`,
+      [
+        String(full_name).trim(),
+        phone_number ? String(phone_number).trim() : null,
+        normalizedPhone || null,
+        line_id || null,
+        notes || null,
+        userId,
+      ],
     )
 
     if (!result.affectedRows) {
@@ -1414,6 +1532,11 @@ app.put('/api/admin/users/:id', authenticateToken, requireAdmin, async (req, res
     }
   }
 
+  const normalizedPhone = normalizePhoneNumber(phone_number)
+  if (!isPlausiblePhoneNumber(normalizedPhone)) {
+    return res.status(400).json({ error: 'รูปแบบเบอร์โทรศัพท์ไม่ถูกต้อง' })
+  }
+
   try {
     const connection = await pool.getConnection()
 
@@ -1428,6 +1551,26 @@ app.put('/api/admin/users/:id', authenticateToken, requireAdmin, async (req, res
       return res.status(400).json({ error: 'Username already exists' })
     }
 
+    if (normalizedPhone) {
+      const [duplicatePhones] = await connection.query(
+        'SELECT user_id FROM accounts WHERE phone_number_normalized = ? AND user_id != ? LIMIT 1',
+        [normalizedPhone, targetUserId],
+      )
+      if (duplicatePhones.length > 0) {
+        connection.release()
+        return res.status(409).json({ error: 'เบอร์โทรศัพท์นี้ถูกใช้งานโดยบัญชีอื่นแล้ว' })
+      }
+    }
+
+    const [targetRows] = await connection.query(
+      'SELECT user_id, role FROM accounts WHERE user_id = ? LIMIT 1',
+      [targetUserId],
+    )
+    if (targetRows.length === 0) {
+      connection.release()
+      return res.status(404).json({ error: 'ไม่พบบัญชีผู้ใช้' })
+    }
+
     // Build update query
     let updateFields = ['username = ?', 'full_name = ?']
     let updateValues = [username, full_name]
@@ -1436,13 +1579,16 @@ app.put('/api/admin/users/:id', authenticateToken, requireAdmin, async (req, res
       const hashedPassword = await bcrypt.hash(password, 10)
       updateFields.push('password = ?')
       updateValues.push(hashedPassword)
-      // เปลี่ยนรหัสผ่านแล้ว → token เก่าทุกเครื่องของ user คนนี้ใช้ไม่ได้ทันที
+      updateFields.push('password_set_at = NOW()')
+      // เปลี่ยนรหัสผ่านโดยแอดมินแล้ว → token เก่าทุกเครื่องของ user คนนี้ใช้ไม่ได้ทันที
       updateFields.push('token_version = token_version + 1')
     }
 
     if (phone_number !== undefined) {
       updateFields.push('phone_number = ?')
-      updateValues.push(phone_number || null)
+      updateValues.push(phone_number ? String(phone_number).trim() : null)
+      updateFields.push('phone_number_normalized = ?')
+      updateValues.push(normalizedPhone || null)
     }
 
     if (line_id !== undefined) {
@@ -2405,6 +2551,59 @@ async function ensureAdminSchema() {
 
   // Orders and order_details tables already exist in the database
   // No need to create them here
+}
+
+let phaseOneAuthSchemaReady = false
+
+async function ensurePhaseOneAuthSchema() {
+  if (phaseOneAuthSchemaReady) return
+
+  const [columns] = await pool.query(`
+    SELECT COLUMN_NAME AS columnName
+    FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME = 'accounts'
+      AND COLUMN_NAME IN ('phone_number', 'phone_number_normalized')
+  `)
+  const columnNames = new Set(columns.map((row) => row.columnName))
+
+  if (!columnNames.has('phone_number')) {
+    await pool.query(`ALTER TABLE accounts ADD COLUMN phone_number VARCHAR(50) NULL`)
+  }
+  if (!columnNames.has('phone_number_normalized')) {
+    await pool.query(
+      `ALTER TABLE accounts ADD COLUMN phone_number_normalized VARCHAR(32) NULL`,
+    )
+  }
+  const [indexes] = await pool.query(`
+    SELECT DISTINCT INDEX_NAME AS indexName
+    FROM information_schema.STATISTICS
+    WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME = 'accounts'
+      AND INDEX_NAME = 'idx_accounts_phone_number_normalized'
+  `)
+  if (indexes.length === 0) {
+    await pool.query(
+      `ALTER TABLE accounts ADD INDEX idx_accounts_phone_number_normalized (phone_number_normalized)`,
+    )
+  }
+
+  const [accounts] = await pool.query(
+    `SELECT user_id, phone_number, phone_number_normalized
+     FROM accounts
+     WHERE phone_number IS NOT NULL AND TRIM(phone_number) <> ''`,
+  )
+  for (const account of accounts) {
+    const normalized = normalizePhoneNumber(account.phone_number)
+    if (normalized !== String(account.phone_number_normalized || '')) {
+      await pool.query('UPDATE accounts SET phone_number_normalized = ? WHERE user_id = ?', [
+        normalized || null,
+        account.user_id,
+      ])
+    }
+  }
+
+  phaseOneAuthSchemaReady = true
 }
 
 app.get('/api/health', async (_req, res) => {
@@ -9691,6 +9890,9 @@ async function startServer() {
   try {
     await ensureAdminSchema()
     await ensureAuthSchema(pool)
+    await ensurePhaseOneAuthSchema()
+    await ensureLineLoginSchema(pool)
+    await ensureLineRegistrationSchema(pool)
 
     autoSyncPreorderRoundStatuses().catch((error) => {
       console.error('[auto-sync] initial run failed:', error.message)

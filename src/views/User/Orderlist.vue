@@ -236,8 +236,18 @@ const fetchOrders = async () => {
   try {
     loading.value = true
     error.value = null
-    const res = await fetch(`${API_BASE_URL}/orders?user_id=${userId}`)
-    if (!res.ok) throw new Error(`ไม่สามารถโหลดข้อมูลออเดอร์ได้ (${res.status})`)
+    // ไม่ส่ง user_id: เซิร์ฟเวอร์ใส่ให้จาก token เอง (กันเคส user เก่าค้างในเบราว์เซอร์แล้วโดน 403)
+    const res = await fetch(`${API_BASE_URL}/orders`)
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}))
+      const reason =
+        body.message ??
+        body.error ??
+        (res.status === 403 ? 'ถูกระบบความปลอดภัยบล็อก ลองรีเฟรช หรือปิด VPN/Private Relay แล้วลองใหม่' : '')
+      throw new Error(
+        `ไม่สามารถโหลดข้อมูลออเดอร์ได้ (${res.status})${reason ? ` — ${reason}` : ''}`,
+      )
+    }
     const data = await res.json()
     const arr = Array.isArray(data) ? data : (data.orders ?? [])
     orders.value = arr.length || !isGuideMode(route) ? arr : GUIDE_ORDERS

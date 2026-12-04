@@ -6,7 +6,16 @@
 import { clearAuthSession, getAuthToken, setAuthToken } from '@/composables/useAuth'
 
 // เส้นที่ไม่ต้องเด้งไปหน้า login เมื่อได้ 401
-const LOGIN_PATHS = ['/api/login', '/api/register', '/login', '/register', '/api/logout', '/api/logout-all']
+const LOGIN_PATHS = [
+  '/api/login',
+  '/api/register',
+  '/login',
+  '/register',
+  '/api/logout',
+  '/api/logout-all',
+  '/api/auth/line/start',
+  '/api/auth/line/exchange',
+]
 
 function resolveUrl(input) {
   try {

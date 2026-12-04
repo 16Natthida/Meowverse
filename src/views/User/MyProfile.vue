@@ -1,9 +1,10 @@
 <script setup>
-import { ref, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, ref, onMounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useAuth } from '../../composables/useAuth'
 
 const router = useRouter()
+const route = useRoute()
 const { logoutAllDevices } = useAuth()
 const loggingOutAll = ref(false)
 const logoutAllError = ref(null)
@@ -16,11 +17,26 @@ const profile = ref({
   phone_number: '',
   line_id: '',
   notes: '',
+  password_set_at: null,
 })
 const loading = ref(true)
 const saving = ref(false)
 const error = ref(null)
 const success = ref(null)
+const lineEnabled = ref(false)
+const lineStatus = ref({ linked: false, displayName: '' })
+const lineLoading = ref(false)
+const lineBusy = ref(false)
+const lineError = ref(null)
+const lineSuccess = ref(null)
+const unlinkPassword = ref('')
+const currentPassword = ref('')
+const newPassword = ref('')
+const passwordBusy = ref(false)
+const passwordError = ref(null)
+const passwordSuccess = ref(null)
+
+const isUserAccount = computed(() => String(getStoredUser()?.role || '').toLowerCase() === 'user')
 
 function getStoredUser() {
   const stored = localStorage.getItem('meowverse-user') ? localStorage : sessionStorage
@@ -64,12 +80,124 @@ async function fetchProfile() {
       phone_number: data.phone_number || '',
       line_id: data.line_id || '',
       notes: data.notes || '',
+      password_set_at: data.password_set_at || null,
     }
   } catch (err) {
     error.value = err.message
   } finally {
     loading.value = false
   }
+}
+
+async function savePassword() {
+  passwordError.value = null
+  passwordSuccess.value = null
+  if (!newPassword.value) {
+    passwordError.value = 'กรุณากรอกรหัสผ่านใหม่'
+    return
+  }
+  passwordBusy.value = true
+  try {
+    const response = await fetch(`${API_BASE_URL}/users/me/password`, {
+      method: 'PUT',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        current_password: currentPassword.value,
+        new_password: newPassword.value,
+      }),
+    })
+    const data = await response.json().catch(() => null)
+    if (!response.ok || !data?.success) throw new Error(data?.error || 'ตั้งรหัสผ่านไม่สำเร็จ')
+    currentPassword.value = ''
+    newPassword.value = ''
+    profile.value.password_set_at = new Date().toISOString()
+    passwordSuccess.value = data.message || 'ตั้งรหัสผ่านเรียบร้อยแล้ว'
+  } catch (err) {
+    passwordError.value = err.message || 'ตั้งรหัสผ่านไม่สำเร็จ'
+  } finally {
+    passwordBusy.value = false
+  }
+}
+
+async function fetchLineConfig() {
+  try {
+    const response = await fetch(`${API_BASE_URL}/auth/line/config`)
+    const data = await response.json().catch(() => null)
+    lineEnabled.value = response.ok && data?.enabled === true
+  } catch {
+    lineEnabled.value = false
+  }
+}
+
+async function fetchLineStatus() {
+  if (!lineEnabled.value || !isUserAccount.value) return
+  lineLoading.value = true
+  try {
+    const response = await fetch(`${API_BASE_URL}/auth/line/status`)
+    const data = await response.json().catch(() => null)
+    if (!response.ok) throw new Error(data?.error || 'โหลดสถานะ LINE ไม่สำเร็จ')
+    lineStatus.value = {
+      linked: data.linked === true,
+      displayName: data.displayName || '',
+    }
+  } catch (err) {
+    lineError.value = err.message
+  } finally {
+    lineLoading.value = false
+  }
+}
+
+async function startLineLink() {
+  lineBusy.value = true
+  lineError.value = null
+  try {
+    const response = await fetch(`${API_BASE_URL}/auth/line/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'link' }),
+    })
+    const data = await response.json().catch(() => null)
+    if (!response.ok || !data?.authorizeUrl) {
+      throw new Error(data?.error || 'ไม่สามารถเริ่มเชื่อมต่อ LINE ได้')
+    }
+    window.location.assign(data.authorizeUrl)
+  } catch (err) {
+    lineError.value = err.message || 'ไม่สามารถเชื่อมต่อ LINE ได้'
+    lineBusy.value = false
+  }
+}
+
+async function unlinkLine() {
+  lineError.value = null
+  lineSuccess.value = null
+  if (!unlinkPassword.value) {
+    lineError.value = 'กรุณากรอกรหัสผ่านเพื่อยืนยันการยกเลิก'
+    return
+  }
+  lineBusy.value = true
+  try {
+    const response = await fetch(`${API_BASE_URL}/auth/line/unlink`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ password: unlinkPassword.value }),
+    })
+    const data = await response.json().catch(() => null)
+    if (!response.ok) throw new Error(data?.error || 'ยกเลิกการเชื่อมต่อ LINE ไม่สำเร็จ')
+    unlinkPassword.value = ''
+    lineSuccess.value = data.message || 'ยกเลิกการเชื่อมต่อ LINE เรียบร้อยแล้ว'
+    await fetchLineStatus()
+  } catch (err) {
+    lineError.value = err.message
+  } finally {
+    lineBusy.value = false
+  }
+}
+
+function applyLineQueryMessage() {
+  const state = String(route.query.line || '')
+  if (state === 'linked') lineSuccess.value = 'เชื่อมต่อ LINE เรียบร้อยแล้ว'
+  if (state === 'already_linked') lineError.value = 'LINE นี้ผูกกับบัญชีอื่นแล้ว กรุณาติดต่อแอดมิน'
+  if (state === 'error') lineError.value = 'เชื่อมต่อ LINE ไม่สำเร็จ กรุณาลองใหม่อีกครั้ง'
 }
 
 async function saveProfile() {
@@ -127,6 +255,9 @@ function goBack() {
 
 onMounted(async () => {
   await fetchProfile()
+  applyLineQueryMessage()
+  await fetchLineConfig()
+  await fetchLineStatus()
 })
 </script>
 
@@ -174,7 +305,7 @@ onMounted(async () => {
         </div>
 
         <div class="profile-section">
-          <label class="profile-label">LINE ID</label>
+          <label class="profile-label">LINE ID สำหรับติดต่อ</label>
           <input type="text" v-model="profile.line_id" placeholder="LINE ID" />
         </div>
 
@@ -193,6 +324,69 @@ onMounted(async () => {
           <p v-if="success" class="success-box">{{ success }}</p>
           <p v-if="!success && !error" class="hint-text">คุณสามารถแก้ไขข้อมูลส่วนตัวในหน้านี้ได้</p>
         </div>
+
+        <section v-if="lineEnabled && isUserAccount" class="line-connect-section">
+          <div>
+            <p class="profile-label">เชื่อมต่อ LINE</p>
+            <p v-if="lineLoading" class="hint-text">กำลังตรวจสอบสถานะ LINE...</p>
+            <p v-else-if="lineStatus.linked" class="line-linked-text">
+              เชื่อมต่อแล้ว{{ lineStatus.displayName ? `ในชื่อ ${lineStatus.displayName}` : '' }}
+            </p>
+            <p v-else class="hint-text">เชื่อมต่อ LINE เพื่อเข้าสู่ระบบได้สะดวกขึ้น</p>
+          </div>
+
+          <button
+            v-if="!lineStatus.linked"
+            class="line-connect-btn"
+            type="button"
+            :disabled="lineBusy || lineLoading"
+            @click="startLineLink"
+          >
+            {{ lineBusy ? 'กำลังเชื่อมต่อ...' : 'เชื่อมต่อ LINE' }}
+          </button>
+
+          <div v-else class="line-unlink-area">
+            <input
+              v-model="unlinkPassword"
+              type="password"
+              autocomplete="current-password"
+              placeholder="รหัสผ่านเพื่อยืนยันการยกเลิก"
+            />
+            <button class="btn btn--danger-outline" type="button" :disabled="lineBusy" @click="unlinkLine">
+              {{ lineBusy ? 'กำลังยกเลิก...' : 'ยกเลิกการเชื่อมต่อ' }}
+            </button>
+          </div>
+
+          <p v-if="lineError" class="error-box">{{ lineError }}</p>
+          <p v-if="lineSuccess" class="success-box">{{ lineSuccess }}</p>
+        </section>
+
+        <section class="password-section">
+          <div>
+            <p class="profile-label">ตั้งรหัสผ่าน</p>
+            <p class="hint-text">
+              {{ profile.password_set_at ? 'เปลี่ยนรหัสผ่านบัญชีของคุณ' : 'บัญชีนี้ยังไม่มีรหัสผ่าน สามารถตั้งได้หลังจากเข้าสู่ระบบด้วย LINE' }}
+            </p>
+          </div>
+          <input
+            v-if="profile.password_set_at"
+            v-model="currentPassword"
+            type="password"
+            autocomplete="current-password"
+            placeholder="รหัสผ่านเดิม"
+          />
+          <input
+            v-model="newPassword"
+            type="password"
+            autocomplete="new-password"
+            placeholder="รหัสผ่านใหม่อย่างน้อย 8 ตัวอักษร"
+          />
+          <button class="btn btn--primary" type="button" :disabled="passwordBusy" @click="savePassword">
+            {{ passwordBusy ? 'กำลังบันทึก...' : 'บันทึกรหัสผ่าน' }}
+          </button>
+          <p v-if="passwordError" class="error-box">{{ passwordError }}</p>
+          <p v-if="passwordSuccess" class="success-box">{{ passwordSuccess }}</p>
+        </section>
 
         <div class="security-section">
           <div>
@@ -370,6 +564,29 @@ textarea {
   border-top: 1px solid #ece4ff;
 }
 
+.password-section {
+  display: grid;
+  gap: 0.7rem;
+  margin-top: 1.5rem;
+  padding: 1.1rem;
+  border: 1px solid #e4d8f8;
+  border-radius: 18px;
+  background: #fcfaff;
+}
+
+.password-section input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.7rem 0.8rem;
+  border: 1px solid #dfd2f1;
+  border-radius: 10px;
+  font: inherit;
+}
+
+.password-section .btn {
+  width: fit-content;
+}
+
 .security-section .hint-text {
   margin-top: 0.25rem;
 }
@@ -385,6 +602,51 @@ textarea {
 }
 
 .btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.line-connect-section {
+  display: grid;
+  gap: 0.8rem;
+  margin-top: 1.5rem;
+  padding: 1.1rem;
+  border: 1px solid #c9efd7;
+  border-radius: 18px;
+  background: #f3fff7;
+}
+
+.line-linked-text {
+  margin: 0.25rem 0 0;
+  color: #087f3f;
+  font-size: 0.92rem;
+}
+
+.line-connect-btn {
+  width: fit-content;
+  padding: 0.7rem 1rem;
+  border: none;
+  border-radius: 12px;
+  background: #06c755;
+  color: #fff;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.line-unlink-area {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+}
+
+.line-unlink-area input {
+  flex: 1;
+  min-width: 0;
+}
+
+.line-connect-btn:disabled,
+.line-unlink-area .btn:disabled {
   opacity: 0.6;
   cursor: not-allowed;
 }
@@ -423,6 +685,15 @@ textarea {
   .profile-actions {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .line-unlink-area {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .line-connect-btn {
+    width: 100%;
   }
 }
 </style>

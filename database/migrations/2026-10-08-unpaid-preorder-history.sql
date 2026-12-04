@@ -1,8 +1,16 @@
 -- Archive unpaid, expired preorder orders without changing existing order data.
 -- Run once against the target database before deploying the updated backend.
 
-ALTER TABLE orders
-  ADD COLUMN IF NOT EXISTS customer_name_snapshot VARCHAR(255) NULL AFTER user_id;
+SET @sql := (
+  SELECT IF(COUNT(*) = 0,
+    'ALTER TABLE orders ADD COLUMN customer_name_snapshot VARCHAR(255) NULL AFTER user_id',
+    'SELECT 1')
+  FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders' AND COLUMN_NAME = 'customer_name_snapshot'
+);
+PREPARE stmt FROM @sql;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
 
 CREATE TABLE IF NOT EXISTS unpaid_preorder_orders (
   history_id BIGINT NOT NULL AUTO_INCREMENT,

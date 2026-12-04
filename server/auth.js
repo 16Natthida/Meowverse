@@ -111,7 +111,7 @@ export function normalizeRole(role) {
 // account ต้องมี user_id, username, role, token_version
 // options.remember = ผู้ใช้ติ๊ก "จดจำฉัน" (admin ไม่มีผล)
 // options.authTime = เวลาที่ login ครั้งแรก (ใช้ตอนต่ออายุ เพื่อคุมอายุ session สูงสุด)
-export function signAccessToken(account, { remember = false, authTime } = {}) {
+export function signAccessToken(account, { remember = false, authTime, authMethod = 'password' } = {}) {
   const userId = Number(account?.user_id ?? account?.id)
   if (!Number.isInteger(userId) || userId <= 0) {
     throw new Error('signAccessToken: invalid user id')
@@ -130,6 +130,7 @@ export function signAccessToken(account, { remember = false, authTime } = {}) {
       username: String(account.username || ''),
       tv: Number(account.token_version) || 0, // ต้องตรงกับ accounts.token_version ถึงจะใช้ได้
       rem: rememberMe ? 1 : 0,
+      am: authMethod === 'line' ? 'line' : 'password',
       auth_time: loginTime,
       jti: crypto.randomBytes(16).toString('hex'), // รหัสของ token ใบนี้ (ใช้ตอน logout)
       iat: now,
@@ -140,6 +141,23 @@ export function signAccessToken(account, { remember = false, authTime } = {}) {
   )
 
   return { token, expiresAt: exp * 1000 }
+}
+
+// รูปแบบ response กลางของการเข้าสู่ระบบทุกช่องทาง (รหัสผ่านและ LINE)
+export function buildLoginResponse(account, { remember = false, authMethod = 'password' } = {}) {
+  const { token, expiresAt } = signAccessToken(account, { remember, authMethod })
+  return {
+    success: true,
+    token,
+    tokenType: 'Bearer',
+    expiresAt,
+    user: {
+      user_id: account.user_id,
+      username: account.username,
+      role: account.role,
+      full_name: account.full_name || '',
+    },
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -243,7 +261,7 @@ export async function authenticateToken(req, res, next) {
   try {
     const db = req.app.locals.db
     const [rows] = await db.query(
-      `SELECT a.user_id, a.username, a.role, a.token_version,
+      `SELECT a.user_id, a.username, a.role, a.token_version, a.member_status,
               EXISTS(SELECT 1 FROM revoked_tokens r WHERE r.jti = ?) AS revoked
        FROM accounts a
        WHERE a.user_id = ?
@@ -255,6 +273,13 @@ export async function authenticateToken(req, res, next) {
     }
 
     const account = rows[0]
+    if (
+      normalizeRole(account.role) === ROLES.USER &&
+      account.member_status &&
+      String(account.member_status).toLowerCase() !== 'approved'
+    ) {
+      return sendUnauthorized(res, 'บัญชีนี้ยังไม่ได้รับอนุมัติให้ใช้งาน', 'MEMBER_NOT_APPROVED')
+    }
     if (Number(account.revoked) === 1 || Number(payload.tv) !== Number(account.token_version)) {
       return sendUnauthorized(res, 'เซสชันนี้ถูกยกเลิกแล้ว กรุณาเข้าสู่ระบบใหม่', 'TOKEN_REVOKED')
     }
@@ -263,6 +288,9 @@ export async function authenticateToken(req, res, next) {
       id: Number(account.user_id),
       username: account.username,
       role: normalizeRole(account.role),
+      authMethod: payload.am === 'line' ? 'line' : 'password',
+      remember: Number(payload.rem) === 1,
+      authTime: Number(payload.auth_time),
       tokenId,
       tokenExpiresAt: Number(payload.exp),
     }
@@ -275,6 +303,7 @@ export async function authenticateToken(req, res, next) {
       const refreshed = signAccessToken(account, {
         remember: Number(payload.rem) === 1,
         authTime: Number(payload.auth_time),
+        authMethod: payload.am === 'line' ? 'line' : 'password',
       })
       if (refreshed.expiresAt / 1000 > Number(payload.exp)) {
         res.setHeader(REFRESH_HEADER, refreshed.token)
@@ -393,6 +422,18 @@ const ACCESS_RULES = [
   ['POST', '/api/register', PUBLIC],
   ['POST', '/api/logout', USER],
   ['POST', '/api/logout-all', USER],
+  ['GET', '/api/auth/line/config', PUBLIC],
+  ['POST', '/api/auth/line/start', PUBLIC],
+  ['GET', '/api/auth/line/callback', PUBLIC],
+  ['POST', '/api/auth/line/exchange', PUBLIC],
+  ['POST', '/api/auth/line/unlink', USER],
+  ['GET', '/api/auth/line/status', USER],
+  ['POST', '/api/registration/submit', PUBLIC],
+  ['GET', '/api/registration/status', PUBLIC],
+  ['GET', '/api/registration/admin/registrations', ADMIN],
+  ['POST', '/api/registration/admin/registrations/:id/approve', ADMIN],
+  ['POST', '/api/registration/admin/registrations/:id/reject', ADMIN],
+  ['GET', '/api/registration/admin/members/line-status', ADMIN],
 
   // --- ข้อมูลสาธารณะ (หน้า login / หน้าร้าน) ---
   ['GET', '/api/health', PUBLIC],
@@ -408,6 +449,7 @@ const ACCESS_RULES = [
   // --- โปรไฟล์ตัวเอง ---
   ['GET', '/api/users/me', USER],
   ['PUT', '/api/users/me', USER],
+  ['PUT', '/api/users/me/password', USER],
 
   // --- หน้าชำระเงิน / แจ้งเตือน ---
   ['GET', '/api/qrcodes', USER],

@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuth } from '../../composables/useAuth'
 import { GUIDE_CART_ITEMS, GUIDE_CATEGORIES, GUIDE_PRODUCTS, isGuideMode } from '../../utils/guideDemoData'
@@ -26,6 +26,42 @@ function resolveProductImageUrl(value) {
 }
 
 const currentUser = computed(() => getUser())
+const lineBannerVisible = ref(false)
+const LINE_BANNER_DISMISS_KEY = 'meowverse-line-banner-dismissed'
+
+function isLineBannerDismissed() {
+  try {
+    return localStorage.getItem(LINE_BANNER_DISMISS_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function dismissLineBanner() {
+  lineBannerVisible.value = false
+  try {
+    localStorage.setItem(LINE_BANNER_DISMISS_KEY, '1')
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function loadLineBanner() {
+  if (isGuideMode(route) || String(currentUser.value?.role || '').toLowerCase() !== 'user') return
+  if (isLineBannerDismissed()) return
+
+  try {
+    const configResponse = await fetch(`${API_BASE_URL}/auth/line/config`)
+    const config = await configResponse.json().catch(() => null)
+    if (!configResponse.ok || config?.enabled !== true) return
+
+    const statusResponse = await fetch(`${API_BASE_URL}/auth/line/status`)
+    const status = await statusResponse.json().catch(() => null)
+    if (statusResponse.ok && status?.linked !== true) lineBannerVisible.value = true
+  } catch {
+    // LINE is an optional feature; do not block the product page if unavailable.
+  }
+}
 const showUserMenu = ref(false)
 const userMenuRef = ref(null)
 
@@ -88,21 +124,45 @@ function handleShellSearch(event) {
 onMounted(() => {
   document.addEventListener('click', handleOutsideClick)
   window.addEventListener('meowverse:user-search', handleShellSearch)
+  window.addEventListener('resize', handleViewportResize)
 })
 
 onUnmounted(() => {
   document.removeEventListener('click', handleOutsideClick)
   window.removeEventListener('meowverse:user-search', handleShellSearch)
+  window.removeEventListener('resize', handleViewportResize)
+  clearTimeout(resizeTimer)
 })
 
 const activeTab = ref('พร้อมส่ง')
-const activeCategory = ref(null)
+// เก็บหน้า/หมวดไว้ใน URL (?page=3&cat=5) เพื่อให้รีเฟรชหรือกดย้อนกลับแล้วกลับมาที่เดิม
+const activeCategory = ref(
+  route.query.cat !== undefined && route.query.cat !== '' && Number.isFinite(Number(route.query.cat))
+    ? Number(route.query.cat)
+    : null,
+)
 const products = ref([])
 const categories = ref([])
 const loading = ref(true)
 const error = ref(null)
-const currentPage = ref(1)
-const itemsPerPage = 8
+const currentPage = ref(Math.max(1, parseInt(route.query.page, 10) || 1))
+const productsSectionRef = ref(null)
+
+// จำนวนสินค้าต่อหน้าปรับตามขนาดจอ: จอคอมเห็นเยอะ มือถือไม่ยาวเกินไป
+const viewportWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1280)
+const itemsPerPage = computed(() => {
+  const w = viewportWidth.value
+  if (w >= 1100) return 20
+  if (w >= 700) return 12
+  return 8
+})
+let resizeTimer = null
+function handleViewportResize() {
+  clearTimeout(resizeTimer)
+  resizeTimer = setTimeout(() => {
+    viewportWidth.value = window.innerWidth
+  }, 150)
+}
 const searchQuery = ref('')
 const cartNotice = ref({ msg: '', type: '' })
 const cartLoading = ref({})
@@ -676,7 +736,7 @@ const addToCart = async (product, flavor = '', qty = 1, sourceEvent = null) => {
     }
 
     showNotice(
-      `เพิ่ม "${payload.flavor ? ` (${payload.flavor})` : ''}" ลงตะกร้าแล้ว!`,
+      `เพิ่ม "${product.name}${payload.flavor ? ` (${payload.flavor})` : ''}" ลงตะกร้าแล้ว`,
       'success',
     )
 
@@ -707,6 +767,7 @@ function goToOrders() {
 
 function openProductDetail(product) {
   selectedProduct.value = product
+  if (!route.query.pd) router.push({ query: { ...route.query, pd: '1' } })
   const firstFlavor = product.flavors?.[0] || ''
   selectedFlavor.value = firstFlavor
   const idx = findFlavorImageIndex(firstFlavor)
@@ -715,7 +776,16 @@ function openProductDetail(product) {
   detailDescriptionExpanded.value = false
 }
 
+// ปิดป๊อปอัปรายละเอียดสินค้า: ถ้าเปิดไว้ด้วย history ให้ย้อนกลับ 1 ขั้น (watch ด้านล่างจะเคลียร์ state ให้)
 function closeProductDetail() {
+  if (route.query.pd) {
+    router.back()
+    return
+  }
+  resetProductDetail()
+}
+
+function resetProductDetail() {
   selectedProduct.value = null
   selectedFlavor.value = ''
   selectedPreviewIndex.value = 0
@@ -723,6 +793,21 @@ function closeProductDetail() {
   detailDescriptionExpanded.value = false
   imageViewerOpen.value = false
 }
+
+// ปุ่มย้อนกลับของมือถือ/เบราว์เซอร์ = ปิดป๊อปอัป; ถ้ามี ?pd ค้าง (รีเฟรช/ย้อนกลับจากหน้าอื่น) ให้ลบทิ้ง
+watch(
+  () => route.query.pd,
+  (value) => {
+    if (!value && selectedProduct.value) {
+      resetProductDetail()
+    } else if (value && !selectedProduct.value) {
+      const next = { ...route.query }
+      delete next.pd
+      router.replace({ query: next })
+    }
+  },
+  { immediate: true },
+)
 
 // ── POPUP ดูรูปใหญ่ (ขนาดเท่ากรอบ .detail-layout) ──
 function openImageViewer() {
@@ -894,9 +979,12 @@ let noticeTimer = null
 function showNotice(msg, type = 'success') {
   cartNotice.value = { msg, type }
   clearTimeout(noticeTimer)
-  noticeTimer = setTimeout(() => {
-    cartNotice.value = { msg: '', type: '' }
-  }, 3500)
+  noticeTimer = setTimeout(
+    () => {
+      cartNotice.value = { msg: '', type: '' }
+    },
+    type === 'success' ? 5000 : 3500,
+  )
 }
 
 function getEffectiveItemType(product) {
@@ -1127,7 +1215,7 @@ const recommendedProducts = computed(() => {
 })
 
 const totalPages = computed(() =>
-  Math.max(1, Math.ceil(filteredProducts.value.length / itemsPerPage)),
+  Math.max(1, Math.ceil(filteredProducts.value.length / itemsPerPage.value)),
 )
 
 const paginationItems = computed(() => {
@@ -1155,8 +1243,8 @@ const paginationItems = computed(() => {
 })
 
 const paginatedProducts = computed(() => {
-  const start = (currentPage.value - 1) * itemsPerPage
-  return filteredProducts.value.slice(start, start + itemsPerPage)
+  const start = (currentPage.value - 1) * itemsPerPage.value
+  return filteredProducts.value.slice(start, start + itemsPerPage.value)
 })
 
 // จัดกลุ่มสินค้าในหน้าปัจจุบันตามรอบพรีออเดอร์ (แท็บอื่นมีกลุ่มเดียวไม่มีหัวข้อ)
@@ -1175,9 +1263,51 @@ const productGroups = computed(() => {
   return groups
 })
 
-function goToPage(page) {
-  if (page >= 1 && page <= totalPages.value) currentPage.value = page
+function scrollToProductsTop() {
+  nextTick(() => {
+    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+    productsSectionRef.value?.scrollIntoView({
+      behavior: reduceMotion ? 'auto' : 'smooth',
+      block: 'start',
+    })
+  })
 }
+
+function goToPage(page) {
+  if (page >= 1 && page <= totalPages.value) {
+    currentPage.value = page
+    scrollToProductsTop()
+  }
+}
+
+// ถ้าจำนวนหน้าลดลง (เช่น หมุนจอ/เปลี่ยนตัวกรอง) ให้ดึงกลับมาหน้าสุดท้าย — รอโหลดเสร็จก่อนเพื่อไม่ให้เลขหน้าใน URL หาย
+function clampCurrentPage() {
+  if (loading.value) return
+  if (currentPage.value > totalPages.value) currentPage.value = totalPages.value
+}
+watch(totalPages, clampCurrentPage)
+watch(loading, clampCurrentPage)
+
+let suppressQuerySync = false
+function runTabNavigation(path) {
+  suppressQuerySync = true
+  router.push(path).finally(() => {
+    suppressQuerySync = false
+    syncListQuery()
+  })
+}
+
+function syncListQuery() {
+  if (suppressQuerySync) return
+  const next = { ...route.query }
+  if (currentPage.value > 1) next.page = String(currentPage.value)
+  else delete next.page
+  if (activeCategory.value !== null) next.cat = String(activeCategory.value)
+  else delete next.cat
+  if (next.page === route.query.page && next.cat === route.query.cat) return
+  router.replace({ query: next })
+}
+watch([currentPage, activeCategory], syncListQuery)
 
 function handleTabClick(tab) {
   closeMobileMenu()
@@ -1189,7 +1319,7 @@ function handleTabClick(tab) {
   if (tab === 'หน้าหลัก') {
     activeCategory.value = null
     if (route.name !== 'userDashboard') {
-      router.push('/dashboard')
+      runTabNavigation('/dashboard')
       return
     }
     activeTab.value = tab
@@ -1197,7 +1327,7 @@ function handleTabClick(tab) {
   }
   if (tab === 'พร้อมส่ง') {
     if (route.name !== 'products-ready-to-ship') {
-      router.push('/products/ready-to-ship')
+      runTabNavigation('/products/ready-to-ship')
       return
     }
     activeTab.value = tab
@@ -1205,7 +1335,7 @@ function handleTabClick(tab) {
   }
   if (tab === 'พรีออเดอร์') {
     if (route.name !== 'products-preorder') {
-      router.push('/products/preorder')
+      runTabNavigation('/products/preorder')
       return
     }
     activeTab.value = tab
@@ -1305,6 +1435,7 @@ onMounted(async () => {
     fetchLogoImage(),
     fetchPreorderRounds(),
     fetchOrderNotif(),
+    loadLineBanner(),
   ])
 })
 </script>
@@ -1496,8 +1627,31 @@ onMounted(async () => {
           </svg>
         </span>
         {{ cartNotice.msg }}
+        <button
+          v-if="cartNotice.type === 'success'"
+          type="button"
+          class="cart-notice__action"
+          @click="goToCart"
+        >
+          ไปที่ตะกร้า
+        </button>
       </div>
     </transition>
+
+    <section v-if="lineBannerVisible" class="line-link-banner" aria-label="เชื่อมต่อ LINE">
+      <div>
+        <strong>เชื่อมต่อ LINE กับบัญชี Meowverse</strong>
+        <p>เข้าสู่ระบบครั้งต่อไปได้สะดวกขึ้น และรับข่าวสารจากร้านผ่าน LINE OA</p>
+      </div>
+      <div class="line-link-banner__actions">
+        <button type="button" class="line-link-banner__primary" @click="goToUserProfile">
+          เชื่อมต่อ LINE
+        </button>
+        <button type="button" class="line-link-banner__close" aria-label="ปิด" @click="dismissLineBanner">
+          ปิด
+        </button>
+      </div>
+    </section>
 
     <section class="hero">
       <div class="hero__content">
@@ -1593,7 +1747,7 @@ onMounted(async () => {
       </div>
     </section>
 
-    <section class="products">
+    <section ref="productsSectionRef" class="products">
       <div class="products__header">
         <div>
           <h2 class="products__title">สินค้า</h2>
@@ -4313,5 +4467,121 @@ onMounted(async () => {
 @keyframes pulse-green-nav {
   0%, 100% { box-shadow: 0 0 0 0 rgba(34,197,94,0.6); }
   50%       { box-shadow: 0 0 0 4px rgba(34,197,94,0); }
+}
+
+/* ── ปรับการแสดงผลสินค้าตามอุปกรณ์ ── */
+.products {
+  scroll-margin-top: 76px;
+}
+/* จอคอม: การ์ดเล็กลง เห็นสินค้าต่อหน้าจอมากขึ้น */
+@media (min-width: 901px) {
+  .product-grid {
+    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+    gap: 0.75rem;
+  }
+  .product-card__body {
+    padding: 0.6rem;
+  }
+  .product-card__desc {
+    line-clamp: 1;
+    -webkit-line-clamp: 1;
+    margin-bottom: 0.45rem;
+  }
+}
+/* มือถือ: ซ่อนคำอธิบาย ให้การ์ดกระชับ */
+@media (max-width: 480px) {
+  .product-card__desc {
+    display: none;
+  }
+  .product-card__body {
+    padding: 0.5rem;
+  }
+  .product-card__name {
+    font-size: 0.82rem;
+    margin-bottom: 0.4rem;
+  }
+}
+/* ปุ่ม "ไปที่ตะกร้า" ในข้อความแจ้งเตือน */
+.cart-notice__action {
+  pointer-events: auto;
+  margin-left: 0.35rem;
+  border: 1px solid currentColor;
+  background: rgba(255, 255, 255, 0.7);
+  color: inherit;
+  border-radius: 999px;
+  padding: 0.2rem 0.7rem;
+  font: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.cart-notice__action:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.line-link-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin: 1rem 1.25rem 0;
+  padding: 0.95rem 1.1rem;
+  border: 1px solid #bdeccf;
+  border-radius: 18px;
+  background: #f2fff6;
+  color: #14532d;
+}
+
+.line-link-banner p {
+  margin: 0.2rem 0 0;
+  color: #39724e;
+  font-size: 0.9rem;
+}
+
+.line-link-banner__actions {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex: 0 0 auto;
+}
+
+.line-link-banner__primary,
+.line-link-banner__close {
+  border-radius: 10px;
+  padding: 0.55rem 0.85rem;
+  font: inherit;
+  font-size: 0.86rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.line-link-banner__primary {
+  border: 1px solid #06c755;
+  background: #06c755;
+  color: #fff;
+}
+
+.line-link-banner__close {
+  border: 1px solid #bdeccf;
+  background: #fff;
+  color: #39724e;
+}
+
+@media (max-width: 600px) {
+  .cart-notice {
+    left: 0.75rem;
+    right: 0.75rem;
+    top: 62px;
+  }
+
+  .line-link-banner {
+    align-items: stretch;
+    flex-direction: column;
+    margin-inline: 0.8rem;
+  }
+
+  .line-link-banner__actions {
+    justify-content: flex-start;
+  }
 }
 </style>
