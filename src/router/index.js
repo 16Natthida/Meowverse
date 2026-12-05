@@ -174,6 +174,12 @@ const router = createRouter({
       meta: { requiresAuth: true, roles: ['user', 'admin'] },
     },
     {
+      path: '/help/webapp',
+      name: 'webapp-guide',
+      component: () => import('../views/Guide/WebAppGuideView.vue'),
+      meta: { requiresAuth: true, roles: ['user', 'admin'] },
+    },
+    {
       path: '/help/user',
       name: 'user-guide',
       component: () => import('../views/Guide/UserGuideView.vue'),

@@ -245,7 +245,7 @@ onMounted(async () => {
             v-model="newPassword"
             type="password"
             autocomplete="new-password"
-            placeholder="รหัสผ่านใหม่อย่างน้อย 8 ตัวอักษร"
+            placeholder="รหัสผ่านใหม่"
           />
           <button class="btn btn--primary" type="button" :disabled="passwordBusy" @click="savePassword">
             {{ passwordBusy ? 'กำลังบันทึก...' : 'บันทึกรหัสผ่าน' }}

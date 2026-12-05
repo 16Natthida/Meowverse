@@ -186,35 +186,13 @@ export function parseTrustProxy(value) {
 // Password policy
 // ===========================================================================
 
-export const PASSWORD_MIN_LENGTH = 8
-const BCRYPT_MAX_BYTES = 72
+export const PASSWORD_MIN_LENGTH = 1
 
-// รหัสผ่านยอดนิยมที่ผู้โจมตีลองก่อนเสมอ (ห้ามใช้)
-const COMMON_PASSWORDS = new Set([
-  '12345678', '123456789', '1234567890', '87654321', '11111111', '00000000', '12341234',
-  '11223344', '88888888', '99999999', 'password', 'password1', 'passw0rd', 'qwertyui',
-  'qwerty123', 'qwertyuiop', 'asdfghjk', 'asdfasdf', 'zxcvbnm1', 'abcdefgh', 'abcd1234',
-  'iloveyou', 'sunshine', 'princess', 'football', 'baseball', 'welcome1', 'admin123',
-  'administrator', 'letmein1', 'trustno1', 'superman', 'whatever', 'aaaaaaaa',
-  'meowverse', 'meowverse1', 'meowverse123',
-])
-
-export function validatePassword(password, { username } = {}) {
+// ไม่มีเงื่อนไขการตั้งรหัสผ่าน: ตั้งอะไรก็ได้ (ขอแค่ไม่เว้นว่าง)
+export function validatePassword(password) {
   const value = String(password ?? '')
   if (value.length < PASSWORD_MIN_LENGTH) {
-    return `รหัสผ่านต้องมีอย่างน้อย ${PASSWORD_MIN_LENGTH} ตัวอักษร`
-  }
-  if (Buffer.byteLength(value, 'utf8') > BCRYPT_MAX_BYTES) {
-    return `รหัสผ่านยาวเกินไป (สูงสุด ${BCRYPT_MAX_BYTES} ตัวอักษรภาษาอังกฤษ)`
-  }
-  // ไม่บังคับชนิดตัวอักษร (ใช้ตัวพิมพ์เล็กล้วน/ภาษาไทยได้) แต่ห้ามรหัสที่เดาง่ายเกินไป
-  const lowered = value.toLowerCase()
-  if (COMMON_PASSWORDS.has(lowered) || /^(.)\1+$/.test(value)) {
-    return 'รหัสผ่านนี้เดาง่ายเกินไป กรุณาตั้งรหัสอื่น'
-  }
-  const name = String(username ?? '').trim().toLowerCase()
-  if (name.length >= 3 && value.toLowerCase().includes(name)) {
-    return 'รหัสผ่านต้องไม่มีชื่อผู้ใช้อยู่ในรหัสผ่าน'
+    return 'กรุณากรอกรหัสผ่าน'
   }
   return null
 }

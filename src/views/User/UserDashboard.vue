@@ -89,6 +89,11 @@ onMounted(() => {
   document.addEventListener('click', handleOutsideClick)
   window.addEventListener('meowverse:user-search', handleShellSearch)
   window.addEventListener('resize', handleViewportResize)
+  nextTick(measureGridColumns)
+  if (typeof ResizeObserver !== 'undefined' && productsSectionRef.value) {
+    gridObserver = new ResizeObserver(() => measureGridColumns())
+    gridObserver.observe(productsSectionRef.value)
+  }
 })
 
 onUnmounted(() => {
@@ -96,6 +101,7 @@ onUnmounted(() => {
   window.removeEventListener('meowverse:user-search', handleShellSearch)
   window.removeEventListener('resize', handleViewportResize)
   clearTimeout(resizeTimer)
+  gridObserver?.disconnect()
 })
 
 const activeTab = ref('พร้อมส่ง')
@@ -114,17 +120,29 @@ const productsSectionRef = ref(null)
 
 // จำนวนสินค้าต่อหน้าปรับตามขนาดจอ: จอคอมเห็นเยอะ มือถือไม่ยาวเกินไป
 const viewportWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1280)
+// จำนวนคอลัมน์จริงของ grid สินค้า (วัดจาก CSS) เพื่อให้จำนวนสินค้าต่อหน้าหารลงตัว → ทุกแถวเต็ม
+const gridColumns = ref(0)
 const itemsPerPage = computed(() => {
   const w = viewportWidth.value
-  if (w >= 1100) return 20
-  if (w >= 700) return 12
-  return 8
+  const target = w >= 1100 ? 20 : w >= 700 ? 12 : 20 // มือถือ: 2 คอลัมน์ × 10 แถว = 20 ชิ้น
+  const cols = gridColumns.value
+  if (!cols || cols < 1) return target
+  // ปัดขึ้นเป็นจำนวนเต็มแถว เช่น 6 คอลัมน์ → 24 ชิ้น (4 แถวเต็ม)
+  return Math.ceil(target / cols) * cols
 })
+function measureGridColumns() {
+  const grid = productsSectionRef.value?.querySelector('.product-grid')
+  if (!grid) return
+  const cols = getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length
+  if (cols > 0 && cols !== gridColumns.value) gridColumns.value = cols
+}
+let gridObserver = null
 let resizeTimer = null
 function handleViewportResize() {
   clearTimeout(resizeTimer)
   resizeTimer = setTimeout(() => {
     viewportWidth.value = window.innerWidth
+    measureGridColumns()
   }, 150)
 }
 const searchQuery = ref('')
@@ -1251,6 +1269,8 @@ function clampCurrentPage() {
 }
 watch(totalPages, clampCurrentPage)
 watch(loading, clampCurrentPage)
+// วัดจำนวนคอลัมน์ใหม่เมื่อสินค้าโหลดเสร็จ / เปลี่ยนแท็บ (grid เพิ่งถูก render)
+watch([loading, activeTab, () => filteredProducts.value.length], () => nextTick(measureGridColumns), { flush: 'post' })
 
 let suppressQuerySync = false
 function runTabNavigation(path) {

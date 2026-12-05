@@ -29,6 +29,7 @@ const shopLinks = [
 const accountLinks = [
   { label: 'ตะกร้าสินค้า', path: '/cart', icon: 'cart' },
   { label: 'บัญชีของฉัน', path: '/profile', icon: 'user' },
+  { label: 'คู่มือติดตั้งเว็บแอป', path: '/help/webapp', icon: 'phone' },
   { label: 'คู่มือการใช้งาน', path: '/help/user', icon: 'book' },
 ]
 
@@ -253,6 +254,7 @@ onBeforeUnmount(() => {
             <span class="user-shell__icon" aria-hidden="true">
               <svg v-if="item.icon === 'cart'" viewBox="0 0 24 24"><circle cx="9" cy="20" r="1"/><circle cx="19" cy="20" r="1"/><path d="M2 3h3l2.2 11h11.2L21 7H6"/></svg>
               <svg v-else-if="item.icon === 'user'" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>
+              <svg v-else-if="item.icon === 'phone'" viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/></svg>
               <svg v-else viewBox="0 0 24 24"><path d="M5 4h10l4 4v12H5z"/><path d="M15 4v5h4M8 13h8M8 17h6"/></svg>
             </span>
             <span class="user-shell__label">{{ item.label }}</span>
