@@ -29,7 +29,7 @@ const shopLinks = [
 const accountLinks = [
   { label: 'ตะกร้าสินค้า', path: '/cart', icon: 'cart' },
   { label: 'บัญชีของฉัน', path: '/profile', icon: 'user' },
-  { label: 'คู่มือติดตั้งเว็บแอป', path: '/help/webapp', icon: 'phone' },
+  { label: 'คู่มือการใช้งาน', path: '/help/webapp', icon: 'phone' },
   { label: 'คู่มือการใช้งาน', path: '/help/user', icon: 'book' },
 ]
 

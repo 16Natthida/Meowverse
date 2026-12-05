@@ -84,6 +84,10 @@ async function savePassword() {
     passwordError.value = 'กรุณากรอกรหัสผ่านใหม่'
     return
   }
+  if (newPassword.value.length < 6) {
+    passwordError.value = 'รหัสผ่านต้องมีอย่างน้อย 6 ตัวอักษร'
+    return
+  }
   passwordBusy.value = true
   try {
     const response = await fetch(`${API_BASE_URL}/users/me/password`, {
@@ -232,7 +236,7 @@ onMounted(async () => {
           <div>
             <p class="profile-label">ตั้งรหัสผ่าน</p>
             <p class="hint-text">
-              เปลี่ยนรหัสผ่านบัญชีของคุณ
+              เปลี่ยนรหัสผ่านบัญชีของคุณ (อย่างน้อย 6 ตัวอักษร)
             </p>
           </div>
           <input
@@ -245,6 +249,7 @@ onMounted(async () => {
             v-model="newPassword"
             type="password"
             autocomplete="new-password"
+            minlength="6"
             placeholder="รหัสผ่านใหม่"
           />
           <button class="btn btn--primary" type="button" :disabled="passwordBusy" @click="savePassword">

@@ -27,7 +27,8 @@
               <input
                 v-model="form.password"
                 type="password"
-                placeholder="ตั้งรหัสผ่านอะไรก็ได้"
+                placeholder="อย่างน้อย 6 ตัวอักษร"
+                minlength="6"
                 maxlength="72"
                 autocomplete="new-password"
                 required

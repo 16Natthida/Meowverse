@@ -74,9 +74,9 @@ function back() {
   <section class="webapp-guide">
     <header class="webapp-guide__hero">
       <p class="eyebrow">Meowverse · Web App</p>
-      <h1>คู่มือติดตั้งเว็บแอป</h1>
+      <h1>คู่มือการเพิ่มเมนูลัด</h1>
       <p class="lead">
-        เพิ่ม Meowverse ไว้บนหน้าจอโฮมหรือเดสก์ท็อป เปิดใช้งานได้ทันทีเหมือนแอปทั่วไป ไม่ต้องพิมพ์ที่อยู่เว็บทุกครั้ง
+        เพิ่ม Meowverse ไว้บนหน้าจอโฮมหรือเดสก์ท็อป เพื่อเปิดใช้งานได้ทันที
       </p>
     </header>
 

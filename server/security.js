@@ -186,13 +186,15 @@ export function parseTrustProxy(value) {
 // Password policy
 // ===========================================================================
 
-export const PASSWORD_MIN_LENGTH = 1
+export const PASSWORD_MIN_LENGTH = 6
 
-// ไม่มีเงื่อนไขการตั้งรหัสผ่าน: ตั้งอะไรก็ได้ (ขอแค่ไม่เว้นว่าง)
 export function validatePassword(password) {
   const value = String(password ?? '')
-  if (value.length < PASSWORD_MIN_LENGTH) {
+  if (!value) {
     return 'กรุณากรอกรหัสผ่าน'
+  }
+  if (value.length < PASSWORD_MIN_LENGTH) {
+    return `รหัสผ่านต้องมีอย่างน้อย ${PASSWORD_MIN_LENGTH} ตัวอักษร`
   }
   return null
 }

@@ -1429,7 +1429,7 @@ app.put('/api/users/me/password', authenticateToken, async (req, res) => {
     const valid = /^\$2[aby]\$/.test(storedPassword)
       ? await bcrypt.compare(currentPassword, storedPassword)
       : Boolean(storedPassword) && safeEqualStrings(storedPassword, currentPassword)
-    if (!valid) return res.status(401).json({ success: false, error: 'รหัสผ่านเดิมไม่ถูกต้อง' })
+    if (!valid) return res.status(400).json({ success: false, error: 'รหัสผ่านเดิมไม่ถูกต้อง' })
 
     const hashedPassword = await bcrypt.hash(newPassword, 10)
     await pool.query(
