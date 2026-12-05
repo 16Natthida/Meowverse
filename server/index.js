@@ -1101,7 +1101,7 @@ function respondFailedLogin(res, username) {
 
   return res.status(401).json({
     success: false,
-    error: 'รหัสสมาชิก/เบอร์โทรหรือรหัสผ่านไม่ถูกต้อง',
+    error: 'รหัสสมาชิก/รหัสผ่านไม่ถูกต้อง',
   })
 }
 
