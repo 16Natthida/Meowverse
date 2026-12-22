@@ -13,6 +13,10 @@ const LOGIN_PATHS = [
   '/register',
   '/api/logout',
   '/api/logout-all',
+  '/api/auth/line/start',
+  '/api/auth/line/exchange',
+  '/api/registration/submit',
+  '/api/registration/status',
 ]
 
 function resolveUrl(input) {

@@ -34,6 +34,8 @@ import {
   validatePassword,
 } from './security.js'
 import { isPlausiblePhoneNumber, normalizePhoneNumber } from './accountUtils.js'
+import { createLineLoginRouter, ensureLineLoginSchema } from './lineLogin.js'
+import { createLineRegistrationRouter, ensureLineRegistrationSchema } from './lineRegistration.js'
 import cartRouter from './cart.js'
 import orderRouter, { deleteOrder, restoreReadyOrderStock } from './order.js'
 import shippingRouter from './shipping.js'
@@ -1004,6 +1006,9 @@ app.use('/api', authorizeApiRequest)
 // user ทั่วไปเข้าถึงได้เฉพาะออเดอร์ของตัวเอง (admin ผ่านได้ทุกออเดอร์)
 app.param('order_id', requireOwnership('orders', 'order_id', 'ไม่พบออเดอร์ที่ระบุ'))
 
+app.use('/api/auth/line', createLineLoginRouter({ db: pool }))
+app.use('/api/registration', createLineRegistrationRouter({ db: pool }))
+
 app.use('/api/cart', cartRouter)
 app.use('/api/orders', orderRouter)
 app.use('/api/admin', shippingRouter)
@@ -1129,7 +1134,7 @@ async function handleLoginRequest(req, res) {
   try {
     let [rows] = await pool.query(
       `SELECT user_id, username, role, full_name, phone_number, password,
-              token_version
+              token_version, member_status
        FROM accounts
        WHERE username = ?
        LIMIT 1`,
@@ -1141,7 +1146,7 @@ async function handleLoginRequest(req, res) {
       if (normalizedPhone && isPlausiblePhoneNumber(normalizedPhone)) {
         const [phoneRows] = await pool.query(
           `SELECT user_id, username, role, full_name, phone_number, password,
-                  token_version
+                  token_version, member_status
            FROM accounts
            WHERE phone_number_normalized = ?
            ORDER BY user_id ASC`,
@@ -1164,6 +1169,13 @@ async function handleLoginRequest(req, res) {
     }
 
     const account = rows[0]
+    if (
+      String(account.role || '').toLowerCase() === 'user' &&
+      account.member_status &&
+      String(account.member_status).toLowerCase() !== 'approved'
+    ) {
+      return res.status(403).json({ success: false, error: 'บัญชีนี้ยังไม่ได้รับอนุมัติให้ใช้งาน' })
+    }
     const storedPassword = String(account.password || '')
     const isHashedPassword = /^\$2[aby]\$/.test(storedPassword)
 
@@ -1415,21 +1427,29 @@ app.put('/api/users/me/password', authenticateToken, async (req, res) => {
 
   try {
     const [rows] = await pool.query(
-      `SELECT user_id, username, password
+      `SELECT user_id, username, password, password_set_at, line_user_id
        FROM accounts WHERE user_id = ? LIMIT 1`,
       [req.user.id],
     )
     if (!rows.length) return res.status(404).json({ success: false, error: 'ไม่พบบัญชีผู้ใช้' })
 
     const account = rows[0]
-    if (!currentPassword) {
-      return res.status(400).json({ success: false, error: 'กรุณากรอกรหัสผ่านเดิมเพื่อยืนยัน' })
-    }
+    const freshLineLogin =
+      req.user.authMethod === 'line' &&
+      Number.isFinite(Number(req.user.authTime)) &&
+      Date.now() - Number(req.user.authTime) * 1000 <= 15 * 60 * 1000
+    const firstPasswordSetup = !account.password_set_at && account.line_user_id && freshLineLogin
+
+    if (!firstPasswordSetup) {
+      if (!currentPassword) {
+        return res.status(400).json({ success: false, error: 'กรุณากรอกรหัสผ่านเดิมเพื่อยืนยัน' })
+      }
     const storedPassword = String(account.password || '')
     const valid = /^\$2[aby]\$/.test(storedPassword)
       ? await bcrypt.compare(currentPassword, storedPassword)
       : Boolean(storedPassword) && safeEqualStrings(storedPassword, currentPassword)
-    if (!valid) return res.status(400).json({ success: false, error: 'รหัสผ่านเดิมไม่ถูกต้อง' })
+      if (!valid) return res.status(401).json({ success: false, error: 'รหัสผ่านเดิมไม่ถูกต้อง' })
+    }
 
     const hashedPassword = await bcrypt.hash(newPassword, 10)
     await pool.query(
@@ -9872,6 +9892,8 @@ async function startServer() {
     await ensureAdminSchema()
     await ensureAuthSchema(pool)
     await ensurePhaseOneAuthSchema()
+    await ensureLineLoginSchema(pool)
+    await ensureLineRegistrationSchema(pool)
 
     autoSyncPreorderRoundStatuses().catch((error) => {
       console.error('[auto-sync] initial run failed:', error.message)

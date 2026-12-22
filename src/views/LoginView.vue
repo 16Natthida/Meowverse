@@ -1,12 +1,13 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useAuth } from '../composables/useAuth'
 
 // หากรูปอยู่ใน src/assets ให้ import แบบนี้:
 // import catImage from '@/assets/images/IMG_3644.JPG'
 
 const router = useRouter()
+const route = useRoute()
 const { login } = useAuth()
 const memberId = ref('')
 const password = ref('')
@@ -14,6 +15,10 @@ const showPassword = ref(false)
 const remember = ref(true)
 const error = ref('')
 const logoImage = ref('')
+const lineEnabled = ref(false)
+const lineRegistrationEnabled = ref(false)
+const lineBusy = ref(false)
+const lineNotice = ref('')
 
 const BACKEND_URL = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_BASE || '/api'
 
@@ -38,7 +43,76 @@ async function fetchLogoSettings() {
   }
 }
 
-onMounted(fetchLogoSettings)
+async function fetchLineConfig() {
+  try {
+    const response = await fetch(`${BACKEND_URL}/auth/line/config`)
+    const data = await response.json().catch(() => null)
+    lineEnabled.value = response.ok && data?.enabled === true
+    lineRegistrationEnabled.value = lineEnabled.value && data?.registrationEnabled === true
+  } catch {
+    lineEnabled.value = false
+    lineRegistrationEnabled.value = false
+  }
+}
+
+function updateLineNotice() {
+  const messages = {
+    cancelled: 'ยกเลิกการเข้าสู่ระบบด้วย LINE แล้ว',
+    not_linked: 'LINE นี้ยังไม่ได้ผูกกับบัญชี กรุณาเข้าสู่ระบบด้วยรหัสเดิม แล้วไปที่บัญชีของฉันเพื่อเชื่อมต่อ LINE',
+    error: 'เข้าสู่ระบบด้วย LINE ไม่สำเร็จ กรุณาลองใหม่อีกครั้ง',
+    not_allowed: 'บัญชีแอดมินไม่สามารถเข้าสู่ระบบด้วย LINE ได้',
+    not_approved: 'บัญชีนี้ยังไม่ได้รับอนุมัติให้ใช้งาน กรุณาตรวจสอบสถานะคำขอสมัคร',
+  }
+  lineNotice.value = messages[String(route.query.line || '')] || ''
+}
+
+async function startLineLogin() {
+  if (lineBusy.value) return
+  lineBusy.value = true
+  error.value = ''
+  try {
+    const response = await fetch(`${BACKEND_URL}/auth/line/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'login' }),
+    })
+    const data = await response.json().catch(() => null)
+    if (!response.ok || !data?.authorizeUrl) {
+      throw new Error(data?.error || 'ไม่สามารถเริ่มเข้าสู่ระบบด้วย LINE ได้')
+    }
+    window.location.assign(data.authorizeUrl)
+  } catch (err) {
+    error.value = err.message || 'ไม่สามารถเชื่อมต่อ LINE ได้'
+    lineBusy.value = false
+  }
+}
+
+async function startLineRegistration() {
+  if (lineBusy.value) return
+  lineBusy.value = true
+  error.value = ''
+  try {
+    const response = await fetch(`${BACKEND_URL}/auth/line/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'register' }),
+    })
+    const data = await response.json().catch(() => null)
+    if (!response.ok || !data?.authorizeUrl) {
+      throw new Error(data?.error || 'ไม่สามารถเริ่มสมัครสมาชิกผ่าน LINE ได้')
+    }
+    window.location.assign(data.authorizeUrl)
+  } catch (err) {
+    error.value = err.message || 'ไม่สามารถเริ่มสมัครสมาชิกผ่าน LINE ได้'
+    lineBusy.value = false
+  }
+}
+
+onMounted(async () => {
+  updateLineNotice()
+  await Promise.all([fetchLogoSettings(), fetchLineConfig()])
+})
+watch(() => route.query.line, updateLineNotice)
 
 // ---- นับถอยหลังเมื่อ login ผิดครบ 10 ครั้ง (ถูกล็อกชั่วคราว) ----
 // backend ล็อกเป็นรายชื่อผู้ใช้ จึงจำไว้ว่าชื่อไหนถูกล็อก เพื่อไม่ให้บล็อกการลองชื่อผู้ใช้อื่น
@@ -339,6 +413,22 @@ async function onSubmit() {
           </button>
         </form>
 
+        <p v-if="lineNotice" class="line-notice" role="alert">{{ lineNotice }}</p>
+        <div v-if="lineEnabled" class="line-login-area">
+          <div class="line-divider"><span>หรือ</span></div>
+          <button type="button" class="line-login-btn" :disabled="lineBusy" @click="startLineLogin">
+            {{ lineBusy ? 'กำลังเชื่อมต่อ LINE...' : 'เข้าสู่ระบบด้วย LINE' }}
+          </button>
+          <button
+            v-if="lineRegistrationEnabled"
+            type="button"
+            class="line-register-link"
+            :disabled="lineBusy"
+            @click="startLineRegistration"
+          >
+            ลูกค้าใหม่ สมัครสมาชิกผ่าน LINE
+          </button>
+        </div>
       </div>
     </section>
 
@@ -586,6 +676,81 @@ async function onSubmit() {
   padding: 0.58rem 0.72rem;
   font-size: 0.82rem;
   font-weight: 700;
+}
+
+.line-notice {
+  margin: 1rem 0 0;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid #f4c77d;
+  border-radius: 12px;
+  background: #fff8e8;
+  color: #7a4a00;
+  font-size: 0.86rem;
+  line-height: 1.55;
+}
+
+.line-login-area {
+  margin-top: 1rem;
+}
+
+.line-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  color: #9d8bb5;
+  font-size: 0.82rem;
+}
+
+.line-divider::before,
+.line-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: #e9def4;
+}
+
+.line-login-btn {
+  width: 100%;
+  margin-top: 0.8rem;
+  padding: 0.85rem 1rem;
+  border: none;
+  border-radius: 14px;
+  background: #06c755;
+  color: #fff;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.line-login-btn:hover:not(:disabled) {
+  background: #05ae4b;
+}
+
+.line-login-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.line-register-link {
+  width: 100%;
+  margin-top: 0.7rem;
+  padding: 0.55rem 0.75rem;
+  border: 0;
+  background: transparent;
+  color: #6d42a2;
+  font: inherit;
+  font-size: 0.9rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.line-register-link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.line-register-link:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .lock-card {
